@@ -28,7 +28,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/screenshots/Nira.webp" alt="Nira App Preview" width="100%" />
+  <img src="docs/assets/screenshots/home-dock-dark.png" alt="Nira App Preview" width="90%" />
 </p>
 
 > **Nira** is a modern cross-platform media player built on **mpv**, **Tauri v2**, and **Vue 3**. It pairs a refined desktop studio interface with hardware-accelerated HDR/Dolby Vision rendering, on-demand local & network media libraries, browser-based multi-device remote control, and live casting.
@@ -119,6 +119,21 @@ Playback goes straight to upstream **libmpv** through Nira's own Rust FFI bindin
 ---
 
 ## Screenshots
+
+<p align="center">
+  <strong>Home floating sidebar</strong><br>
+  <img src="docs/assets/screenshots/home-floating-dark.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
+  <strong>Home light mode</strong><br>
+  <img src="docs/assets/screenshots/home-dock-light.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
+  <strong>Video playback</strong><br>
+  <img src="docs/assets/screenshots/video-playback.png" alt="Web Remote Controller" width="90%" />
+</p>
 
 <p align="center">
   <strong>Web Remote Controller</strong><br>
