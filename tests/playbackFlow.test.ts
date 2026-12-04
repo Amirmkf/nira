@@ -1,0 +1,952 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createRenderer, reactive, ref } from "vue";
+import ts from "typescript";
+import type { PlayerApi } from "../src/composables/usePlaybackController.ts";
+import type { PlaylistSourceClient } from "../src/core-client/PlaylistSourceClient.ts";
+import type { PlaylistSourceContinuationResultDto } from "../src/core-client/generated/PlaylistSourceContinuationResultDto.ts";
+import type { PreparePlaylistSourceOperationResultDto } from "../src/core-client/generated/PreparePlaylistSourceOperationResultDto.ts";
+import type { PlaybackEventIdentity } from "../src/types/events.ts";
+
+// Execute the real composables and Vue lifecycle. Only the persisted-settings IO is replaced.
+const require = createRequire(import.meta.url);
+const moduleCache = new Map<string, { exports: unknown }>();
+const loadModule = (file: string): unknown => {
+  const cached = moduleCache.get(file);
+  if (cached) return cached.exports;
+  const module = { exports: {} };
+  moduleCache.set(file, module);
+  const compiled = ts.transpileModule(readFileSync(file, "utf8"), {
+    compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS },
+  });
+  const localRequire = (name: string): unknown => {
+    if (name === "./useUiStateStore") return { loadUiState: async () => null };
+    if (name.startsWith(".")) return loadModule(path.resolve(path.dirname(file), `${name}.ts`));
+    return require(name);
+  };
+  new Function("require", "module", "exports", compiled.outputText)(localRequire, module, module.exports);
+  return module.exports;
+};
+const { usePlaybackFlow } = loadModule(fileURLToPath(
+  new URL("../src/composables/usePlaybackFlow.ts", import.meta.url),
+)) as typeof import("../src/composables/usePlaybackFlow.ts");
+const { usePlaybackLoadingState } = loadModule(fileURLToPath(
+  new URL("../src/composables/usePlaybackLoadingState.ts", import.meta.url),
+)) as typeof import("../src/composables/usePlaybackLoadingState.ts");
+const { useAppPlaybackEvents } = loadModule(fileURLToPath(
+  new URL("../src/composables/useAppPlaybackEvents.ts", import.meta.url),
+)) as typeof import("../src/composables/useAppPlaybackEvents.ts");
+
+const deferred = <T>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+};
+const settle = async () => {
+  for (let attempt = 0; attempt < 12; attempt += 1) await Promise.resolve();
+};
+const result = (key: string): PlaylistSourceContinuationResultDto => ({
+  playlistId: null, playbackKey: key, title: null, isLivePlayback: false, superseded: false,
+});
+const supersededResult = (): PlaylistSourceContinuationResultDto => ({
+  ...result(""), playbackKey: null, superseded: true,
+});
+const action: PreparePlaylistSourceOperationResultDto = {
+  type: "clientActionRequired",
+  action: { operationId: "selected-files", suggestedName: "Selected files", itemCount: 2, sourceLabel: null },
+  isLivePlayback: false,
+  playlistEntryCount: 2,
+};
+const renderer = createRenderer({
+  createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
+  insert: () => {}, remove: () => {}, setText: () => {}, setElementText: () => {},
+  parentNode: () => null, nextSibling: () => null, patchProp: () => {},
+});
+
+const fixture = (options: {
+  onPlaybackIntent?: () => Promise<void>;
+  confirmation?: ReturnType<typeof deferred<{ shouldCreate: boolean; name: string }>>;
+} = {}) => {
+  const loads: Array<{ key: string; requestId?: string } & ReturnType<typeof deferred<PlaylistSourceContinuationResultDto>>> = [];
+  const preparations: Array<{ sources: string[]; clientId: string } & ReturnType<typeof deferred<PreparePlaylistSourceOperationResultDto>>> = [];
+  const continuations: Array<{ clientId: string } & ReturnType<typeof deferred<PlaylistSourceContinuationResultDto>>> = [];
+  const started: Array<{ url: string; position: number }> = [];
+  let confirmationCount = 0;
+  const loading = usePlaybackLoadingState();
+  const player = {
+    state: reactive({
+      media: { url: "", title: "", isFileLoaded: false, isLivePlayback: false, lastLoadedUrl: "" },
+      playback: {
+        currentTime: 0, duration: 0, bufferedTime: 0, isPlaying: false, isBuffering: false,
+        downloadSpeedBps: 0, hwdecCurrent: "", videoBitrate: 0, volume: 100,
+      },
+      window: { isFullscreen: false },
+    }),
+    loadPlaybackSource: (key: string, _title?: string, requestId?: string) => {
+      const load = { key, requestId, ...deferred<PlaylistSourceContinuationResultDto>() };
+      loads.push(load);
+      return load.promise;
+    },
+    stopPlayback: async () => {},
+    setLoopFile: async () => {},
+  } as unknown as PlayerApi;
+  const playlistSourceClient: PlaylistSourceClient = {
+    prepare: ({ sources, clientId }) => {
+      const prepare = { sources: [...sources], clientId, ...deferred<PreparePlaylistSourceOperationResultDto>() };
+      preparations.push(prepare);
+      return prepare.promise;
+    },
+    continue: ({ clientId }) => {
+      const continuation = { clientId, ...deferred<PlaylistSourceContinuationResultDto>() };
+      continuations.push(continuation);
+      return continuation.promise;
+    },
+  };
+  let flow!: ReturnType<typeof usePlaybackFlow>;
+  const app = renderer.createApp({ setup: () => {
+    flow = usePlaybackFlow({
+      isMacOS: false, player, playlistSourceClient, loadingState: loading,
+      tracks: { resetTracks: () => {} },
+      history: { updateTitle: () => {}, recordStop: async () => {} },
+      nowPlaying: { clearArtwork: () => {}, clearNowPlaying: () => {} },
+      hideAllMenus: () => {}, isInfoOpen: ref(false), onPlaybackIntent: options.onPlaybackIntent,
+      requestPlaylistCreation: async () => {
+        confirmationCount += 1;
+        return options.confirmation
+          ? await options.confirmation.promise
+          : { shouldCreate: true, name: "Selected files" };
+      },
+    });
+    return () => null;
+  } });
+  app.mount({});
+  const playbackEvents = useAppPlaybackEvents({
+    player,
+    tracks: { applyExternalTracksForUrl: async () => {} },
+    history: {
+      markPlaybackStarted: (url, position) => { started.push({ url, position }); },
+      recordProgress: () => {},
+    },
+    nowPlaying: { updateNowPlayingMetadata: () => {}, captureNowPlayingArtwork: async () => {} },
+    pendingResume: flow.pendingResume, isLoopOne: ref(false), loadingState: loading,
+  });
+  return {
+    player, loading, flow, loads, preparations, continuations, started, playbackEvents,
+    fileLoaded: (identity: PlaybackEventIdentity | null = { generation: 1, playbackKey: player.state.media.url }) => {
+      if (!flow.acceptPlaybackEvent(identity)) return false;
+      player.state.media.isFileLoaded = true;
+      player.state.media.lastLoadedUrl = player.state.media.url;
+      playbackEvents.onFileLoaded();
+      return true;
+    },
+    playbackRestart: (identity: PlaybackEventIdentity | null = { generation: 1, playbackKey: player.state.media.url }) => {
+      if (!flow.acceptPlaybackEvent(identity)) return false;
+      playbackEvents.onPlaybackRestart();
+      return true;
+    },
+    get confirmationCount() { return confirmationCount; },
+    dispose: () => app.unmount(),
+  };
+};
+
+const sourceA = "https://media.example/previous.mp4";
+const sourceB = "/media/B.mp4";
+const sourceC = "/media/C.mp4";
+
+test("old loading, error and prepared events do not cancel a multi-file selection", async () => {
+  const f = fixture();
+  try {
+    const previous = f.flow.playPath(sourceA);
+    await settle();
+    const selected = f.flow.openSelectedPaths([sourceB, sourceC]);
+    await settle();
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceA, error: null });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceA, error: "Old source failed" });
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceA, resumePosition: 50, requestId: f.loads[0].requestId });
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.player.state.media.url, sourceB);
+    assert.equal(f.flow.pendingResume.value, null);
+    f.preparations[0].resolve(action);
+    await settle();
+    assert.equal(f.confirmationCount, 1);
+    assert.equal(f.continuations.length, 1);
+    assert.equal(f.continuations[0].clientId, f.preparations[0].clientId);
+    f.continuations[0].resolve(result(sourceB));
+    await selected;
+    f.loads[0].resolve(result(sourceA));
+    await previous;
+    assert.equal(f.player.state.media.url, sourceB);
+  } finally { f.dispose(); }
+});
+
+test("a failed multi-file preparation retries the entire selection rather than the previous URL", async () => {
+  const f = fixture();
+  try {
+    const previous = f.flow.playPath(sourceA);
+    await settle();
+    const sources = [sourceB, sourceC];
+    const selected = f.flow.openSelectedPaths(sources);
+    await settle();
+    sources[0] = "/changed-after-selection.mp4";
+    f.flow.onPlaybackLoadStarted({ generation: 1, playbackKey: sourceB, requestId: f.preparations[0].clientId, revision: 10 });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Preparation failed", revision: 11 });
+    f.preparations[0].reject(new Error("Preparation failed"));
+    await selected;
+    assert.equal(f.loading.failedUrl.value, sourceB);
+    const retry = f.flow.onRetryFailedLoad();
+    await settle();
+    assert.deepEqual(f.preparations[1].sources, [sourceB, sourceC]);
+    assert.notEqual(f.preparations[1].clientId, f.preparations[0].clientId);
+    assert.equal(f.loads.length, 1, "Retry must not directly reopen the previous URL");
+    f.preparations[1].resolve({ type: "completed", result: result(sourceB), playlistEntryCount: 2 });
+    await retry;
+    f.loads[0].reject(new Error("Late previous error"));
+    await previous;
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.player.state.media.url, sourceB);
+  } finally { f.dispose(); }
+});
+
+test("old events stay isolated while saving playback intent and awaiting confirmation", async () => {
+  const intent = deferred<void>();
+  const confirmation = deferred<{ shouldCreate: boolean; name: string }>();
+  let intentCount = 0;
+  const f = fixture({
+    onPlaybackIntent: () => ++intentCount === 1 ? Promise.resolve() : intent.promise,
+    confirmation,
+  });
+  try {
+    const previous = f.flow.playPath(sourceA);
+    await settle();
+    const selected = f.flow.openSelectedPaths([sourceB, sourceC]);
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceA, error: "Previous failure" });
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceA, resumePosition: 60, requestId: f.loads[0].requestId });
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.flow.pendingResume.value, null);
+    intent.resolve();
+    await settle();
+    f.preparations[0].resolve(action);
+    await settle();
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceA, error: null });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceA, error: "Previous failure" });
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    confirmation.resolve({ shouldCreate: true, name: "Selected files" });
+    await settle();
+    assert.equal(f.continuations.length, 1);
+    f.continuations[0].resolve(result(sourceB));
+    await selected;
+    f.loads[0].resolve(result(sourceA));
+    await previous;
+  } finally { f.dispose(); }
+});
+
+test("a superseded confirmation cannot submit playback after a newer request", async () => {
+  const confirmation = deferred<{ shouldCreate: boolean; name: string }>();
+  const f = fixture({ confirmation });
+  try {
+    const selected = f.flow.openSelectedPaths([sourceB, sourceC]);
+    await settle();
+    f.preparations[0].resolve(action);
+    await settle();
+    const latest = f.flow.playPath(sourceA);
+    await settle();
+    confirmation.resolve({ shouldCreate: true, name: "Old selection" });
+    await selected;
+    assert.equal(f.continuations.length, 0);
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.loading.loadingUrl.value, sourceA);
+    f.loads[0].resolve(result(sourceA));
+    await latest;
+    assert.equal(f.player.state.media.url, sourceA);
+  } finally { f.dispose(); }
+});
+
+test("prepared canonical network keys and their failures still belong to the active request", async () => {
+  const f = fixture();
+  const source = "smb://server/share/video.mkv";
+  const canonical = "nira://smb/connection/video.mkv";
+  try {
+    const opening = f.flow.playPath(source);
+    await settle();
+    f.flow.onSourceLoadState({ loading: true, loadingKey: source, error: null });
+    f.flow.onSourceLoadState({ loading: true, loadingKey: canonical, error: null });
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: canonical, resumePosition: 25, requestId: f.loads[0].requestId });
+    assert.equal(f.player.state.media.url, canonical);
+    assert.equal(f.loading.loadingUrl.value, canonical);
+    assert.deepEqual(f.flow.pendingResume.value, { url: canonical, position: 25 });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: canonical, error: "Network file failed" });
+    f.loads[0].resolve(result(canonical));
+    await opening;
+    assert.equal(f.loading.loadError.value, "Network file failed");
+    assert.equal(f.loading.failedUrl.value, canonical);
+    assert.equal(f.loading.isLoading.value, false);
+  } finally { f.dispose(); }
+});
+
+test("canonical resolution can return to a previously opened key without accepting its old snapshots", async () => {
+  const f = fixture();
+  const source = "smb://server/share/video.mkv";
+  const canonical = "nira://smb/connection/video.mkv";
+  try {
+    const previous = f.flow.playPath(canonical);
+    await settle();
+    const opening = f.flow.playPath(source);
+    await settle();
+    f.flow.onSourceLoadState({ loading: true, loadingKey: canonical, error: null });
+    assert.equal(f.loading.loadingUrl.value, source);
+    f.flow.onSourceLoadState({ loading: true, loadingKey: source, error: null });
+    f.flow.onSourceLoadState({ loading: true, loadingKey: canonical, error: null });
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: canonical, resumePosition: 15, requestId: f.loads[1].requestId });
+    assert.equal(f.player.state.media.url, canonical);
+    assert.equal(f.loading.loadingUrl.value, canonical);
+    assert.deepEqual(f.flow.pendingResume.value, { url: canonical, position: 15 });
+    f.loads[1].resolve(result(canonical));
+    await opening;
+    f.loads[0].reject(new Error("Late previous error"));
+    await previous;
+    assert.equal(f.loading.loadError.value, "");
+  } finally { f.dispose(); }
+});
+
+test("a single-entry playlist can fail on its previous entry before the RPC completes", async () => {
+  const f = fixture();
+  try {
+    f.player.state.media.url = sourceB;
+    f.player.state.media.isFileLoaded = true;
+    const opening = f.flow.openSelectedPaths(["/media/single-entry.m3u"]);
+    await settle();
+    // Core loads the entry directly, so there is no sourceLoading snapshot for the playlist.
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null });
+    f.flow.onPlaybackLoadPrepared({ generation: 1,
+      playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
+    });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Current entry failed" });
+    f.preparations[0].resolve({ type: "completed", result: result(sourceB), playlistEntryCount: 1 });
+    await opening;
+    assert.equal(f.loading.loadError.value, "Current entry failed");
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.failedUrl.value, sourceB);
+    assert.equal(f.player.state.media.url, sourceB);
+  } finally { f.dispose(); }
+});
+
+test("a fast canonical success records the entry and resume position before the RPC completes", async () => {
+  const f = fixture();
+  try {
+    const previous = f.flow.playPath(sourceB);
+    await settle();
+    const opening = f.flow.openSelectedPaths(["/media/single-entry.m3u"]);
+    await settle();
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 80, requestId: f.loads[0].requestId });
+    assert.equal(f.flow.pendingResume.value, null, "the old request cannot bind an identical entry key");
+    f.flow.onPlaybackLoadPrepared({ generation: 1,
+      playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
+    });
+    f.fileLoaded();
+    assert.deepEqual(f.started, [{ url: sourceB, position: 15 }]);
+    assert.equal(f.loading.isLoading.value, false);
+    f.preparations[0].resolve({ type: "completed", result: result(sourceB), playlistEntryCount: 1 });
+    await opening;
+    f.loads[0].resolve(result(sourceB));
+    await previous;
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 80, requestId: f.loads[0].requestId });
+    assert.equal(f.flow.pendingResume.value, null);
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.loading.isLoading.value, false);
+  } finally { f.dispose(); }
+});
+
+test("canonical recovery before the RPC completes does not replay an earlier error", async () => {
+  const f = fixture();
+  try {
+    f.player.state.media.url = sourceB;
+    const opening = f.flow.openSelectedPaths(["/media/single-entry.m3u"]);
+    await settle();
+    f.flow.onPlaybackLoadPrepared({ generation: 1,
+      playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
+    });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Temporary entry failure" });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null });
+    f.fileLoaded();
+    f.playbackRestart();
+    f.preparations[0].resolve({ type: "completed", result: result(sourceB), playlistEntryCount: 1 });
+    await opening;
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.player.state.media.isFileLoaded, true);
+    assert.equal(f.started[0].url, sourceB);
+  } finally { f.dispose(); }
+});
+
+test("an external Core prepared event retires the last local request identity", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceC, resumePosition: 30, requestId: null });
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 15, requestId: f.loads[0].requestId });
+    assert.equal(f.player.state.media.url, sourceC);
+    assert.deepEqual(f.flow.pendingResume.value, { url: sourceC, position: 30 });
+  } finally { f.dispose(); }
+});
+
+test("external Core playback supersedes a local confirmation and records its actual source", async () => {
+  for (const requestId of [null, "other-client-playback-42"]) {
+    const confirmation = deferred<{ shouldCreate: boolean; name: string }>();
+    const f = fixture({ confirmation });
+    try {
+      const selected = f.flow.openSelectedPaths([sourceB, sourceC]);
+      await settle();
+      f.preparations[0].resolve(action);
+      await settle();
+      const previousRequestId = f.preparations[0].clientId;
+      f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceA, resumePosition: 35, requestId });
+      f.fileLoaded();
+      assert.deepEqual(f.started, [{ url: sourceA, position: 35 }]);
+      confirmation.resolve({ shouldCreate: true, name: "Superseded selection" });
+      await selected;
+      assert.equal(f.continuations.length, 0);
+      f.flow.onPlaybackLoadPrepared({ generation: 1,
+        playbackKey: sourceB, resumePosition: 50, requestId: previousRequestId,
+      });
+      assert.equal(f.player.state.media.url, sourceA);
+      assert.equal(f.flow.pendingResume.value, null);
+      assert.equal(f.loading.loadError.value, "");
+      assert.equal(f.loading.isLoading.value, false);
+    } finally { f.dispose(); }
+  }
+});
+
+test("an external Core task cannot be replaced by a late local RPC result", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceA, resumePosition: 35, requestId: null });
+    f.fileLoaded();
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+    f.flow.onPlaybackLoadPrepared({ generation: 1,
+      playbackKey: sourceB, resumePosition: 0, requestId: f.loads[0].requestId,
+    });
+    assert.equal(f.player.state.media.url, sourceA);
+    assert.deepEqual(f.started, [{ url: sourceA, position: 35 }]);
+    assert.equal(f.flow.pendingResume.value, null);
+  } finally { f.dispose(); }
+});
+
+test("editing or stopping playback invalidates pending command results", async () => {
+  for (const stop of [false, true]) {
+    const f = fixture();
+    try {
+      const opening = f.flow.playPath(sourceA);
+      await settle();
+      if (stop) await f.flow.onStopPlayback();
+      else f.flow.onUpdateUrl(sourceB);
+      f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceA, resumePosition: 45, requestId: f.loads[0].requestId });
+      f.loads[0].reject(new Error("Late old failure"));
+      await opening;
+      assert.equal(f.loading.loadError.value, "");
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.player.state.media.url, stop ? sourceA : sourceB);
+    } finally { f.dispose(); }
+  }
+});
+
+test("all manually entered sources are submitted before playback errors are classified", async () => {
+  for (const source of ["Hellotest", "dvd://"]) {
+    const f = fixture();
+    try {
+      f.flow.onUpdateUrl(source);
+      const opening = f.flow.onLoadFile();
+      await settle();
+      assert.deepEqual(f.preparations[0].sources, [source]);
+      f.preparations[0].resolve({ type: "completed", result: result(source), playlistEntryCount: null });
+      await opening;
+      assert.equal(f.player.state.media.url, source);
+      assert.equal(f.loading.loadError.value, "");
+    } finally { f.dispose(); }
+  }
+});
+
+test("a Core-superseded direct load ends its spinner without reporting failure or history", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const requestId = f.loads[0].requestId;
+    f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null });
+    assert.equal(f.loading.isLoading.value, true, "Core acceptance alone does not complete an open");
+    f.loads[0].resolve(supersededResult());
+    await opening;
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadingUrl.value, "");
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.loading.failedUrl.value, "");
+    assert.equal(f.flow.hideHistory.value, false);
+    assert.deepEqual(f.started, []);
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 15, requestId });
+    assert.equal(f.flow.pendingResume.value, null, "the superseded identity is retired");
+    assert.equal(f.loading.loadingUrl.value, "");
+  } finally { f.dispose(); }
+});
+
+test("Core-superseded playlist preparation and continuation finish without failure or history", async () => {
+  for (const phase of ["prepare", "continue"]) {
+    const f = fixture();
+    try {
+      const opening = f.flow.openSelectedPaths([sourceB, sourceC]);
+      await settle();
+      if (phase === "continue") {
+        f.preparations[0].resolve(action);
+        await settle();
+      }
+      f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null });
+      assert.equal(f.loading.isLoading.value, true);
+      if (phase === "prepare") {
+        f.preparations[0].resolve({ type: "completed", result: supersededResult(), playlistEntryCount: null });
+      } else {
+        f.continuations[0].resolve(supersededResult());
+      }
+      await opening;
+      assert.equal(f.loading.isLoading.value, false, phase);
+      assert.equal(f.loading.loadingUrl.value, "", phase);
+      assert.equal(f.loading.loadError.value, "", phase);
+      assert.equal(f.loading.failedUrl.value, "", phase);
+      assert.equal(f.flow.pendingResume.value, null, phase);
+      assert.deepEqual(f.started, [], phase);
+    } finally { f.dispose(); }
+  }
+});
+
+test("late superseded replies cannot clear a newer request's spinner", async () => {
+  for (const phase of ["direct", "prepare", "continue"]) {
+    const f = fixture();
+    try {
+      const previous = phase === "direct"
+        ? f.flow.playPath(sourceB)
+        : f.flow.openSelectedPaths([sourceB, sourceC]);
+      await settle();
+      if (phase === "continue") {
+        f.preparations[0].resolve(action);
+        await settle();
+      }
+      const latest = f.flow.playPath(sourceA);
+      await settle();
+      if (phase === "direct") {
+        f.loads[0].resolve(supersededResult());
+      } else if (phase === "prepare") {
+        f.preparations[0].resolve({ type: "completed", result: supersededResult(), playlistEntryCount: null });
+      } else {
+        f.continuations[0].resolve(supersededResult());
+      }
+      await previous;
+      assert.equal(f.player.state.media.url, sourceA, phase);
+      assert.equal(f.loading.isLoading.value, true, phase);
+      assert.equal(f.loading.loadingUrl.value, sourceA, phase);
+      assert.equal(f.loading.loadError.value, "", phase);
+      assert.deepEqual(f.started, [], phase);
+      f.loads.at(-1)!.resolve(result(sourceA));
+      await latest;
+    } finally { f.dispose(); }
+  }
+});
+
+test("a matching Core cancellation ends a committed load before file-loaded even after its RPC succeeds", async () => {
+  for (const phase of ["direct", "prepare", "continue"]) {
+    const f = fixture();
+    try {
+      const opening = phase === "direct"
+        ? f.flow.playPath(sourceB)
+        : f.flow.openSelectedPaths([sourceB, sourceC]);
+      await settle();
+      if (phase === "continue") {
+        f.preparations[0].resolve(action);
+        await settle();
+      }
+      const requestId = phase === "direct" ? f.loads[0].requestId : f.preparations[0].clientId;
+      const prepared = { generation: 51, playbackKey: sourceB, resumePosition: 15, requestId };
+      f.flow.onPlaybackLoadPrepared(prepared);
+      if (phase === "direct") f.loads[0].resolve(result(sourceB));
+      else if (phase === "prepare") {
+        f.preparations[0].resolve({ type: "completed", result: result(sourceB), playlistEntryCount: 2 });
+      } else f.continuations[0].resolve(result(sourceB));
+      await opening;
+      assert.equal(f.loading.isLoading.value, true, phase);
+      f.flow.onPlaybackLoadCancelled({ generation: 51, playbackKey: sourceB, requestId });
+      assert.equal(f.loading.isLoading.value, false, phase);
+      assert.equal(f.loading.loadingUrl.value, "", phase);
+      assert.equal(f.loading.loadError.value, "", phase);
+      assert.equal(f.loading.failedUrl.value, "", phase);
+      assert.equal(f.flow.pendingResume.value, null, phase);
+      assert.deepEqual(f.started, [], phase);
+      f.flow.onPlaybackLoadPrepared(prepared);
+      assert.equal(f.loading.loadingUrl.value, "", "a cancelled local prepared event cannot revive the load");
+      assert.equal(f.flow.pendingResume.value, null);
+    } finally { f.dispose(); }
+  }
+});
+
+test("Core cancellation while waiting for confirmation retires the operation before continuation", async () => {
+  const confirmation = deferred<{ shouldCreate: boolean; name: string }>();
+  const f = fixture({ confirmation });
+  try {
+    const opening = f.flow.openSelectedPaths([sourceB, sourceC]);
+    await settle();
+    f.preparations[0].resolve(action);
+    await settle();
+    const requestId = f.preparations[0].clientId;
+    f.flow.onPlaybackLoadCancelled({ generation: 52, playbackKey: sourceB, requestId });
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadError.value, "");
+    confirmation.resolve({ shouldCreate: true, name: "Cancelled selection" });
+    await opening;
+    assert.equal(f.continuations.length, 0);
+    assert.equal(f.flow.pendingResume.value, null);
+    assert.deepEqual(f.started, []);
+  } finally { f.dispose(); }
+});
+
+test("an old local cancellation cannot clear a newer request for the same URL", async () => {
+  const f = fixture();
+  try {
+    const previous = f.flow.playPath(sourceB);
+    await settle();
+    const oldRequestId = f.loads[0].requestId;
+    f.flow.onPlaybackLoadPrepared({ generation: 60, playbackKey: sourceB, resumePosition: 10, requestId: oldRequestId });
+    f.loads[0].resolve(result(sourceB));
+    await previous;
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const cancellation = { generation: 60, playbackKey: sourceB, requestId: oldRequestId };
+    f.flow.onPlaybackLoadCancelled(cancellation);
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    const requestId = f.loads[1].requestId;
+    f.flow.onPlaybackLoadPrepared({ generation: 61, playbackKey: sourceB, resumePosition: 20, requestId });
+    f.flow.onPlaybackLoadCancelled(cancellation);
+    assert.equal(f.loading.isLoading.value, true);
+    assert.deepEqual(f.flow.pendingResume.value, { url: sourceB, position: 20 });
+    f.loads[1].resolve(result(sourceB));
+    await opening;
+  } finally { f.dispose(); }
+});
+
+test("external cancellations match the prepared generation and cannot cancel newer same-URL tasks", async () => {
+  for (const requestId of [null, "other-client-playback-42"]) {
+    const f = fixture();
+    try {
+      f.flow.onPlaybackLoadPrepared({ generation: 70, playbackKey: sourceB, resumePosition: 10, requestId });
+      f.flow.onPlaybackLoadPrepared({ generation: 71, playbackKey: sourceB, resumePosition: 20, requestId });
+      f.flow.onPlaybackLoadCancelled({ generation: 70, playbackKey: sourceB, requestId });
+      assert.equal(f.loading.isLoading.value, true);
+      assert.deepEqual(f.flow.pendingResume.value, { url: sourceB, position: 20 });
+      f.flow.onPlaybackLoadCancelled({ generation: 71, playbackKey: sourceB, requestId });
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.loading.loadError.value, "");
+      assert.equal(f.flow.pendingResume.value, null);
+      assert.deepEqual(f.started, []);
+      const opening = f.flow.playPath(sourceB);
+      await settle();
+      f.flow.onPlaybackLoadCancelled({ generation: 71, playbackKey: sourceB, requestId });
+      assert.equal(f.loading.isLoading.value, true, "an external cancellation cannot clear a pending local request");
+      assert.equal(f.loading.loadingUrl.value, sourceB);
+      f.loads[0].resolve(result(sourceB));
+      await opening;
+    } finally { f.dispose(); }
+  }
+});
+
+test("file-loaded and restart only accept the active prepared identity", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const identity = { generation: 80, playbackKey: sourceB };
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 15, requestId: f.loads[0].requestId });
+    for (const stale of [null, { generation: 79, playbackKey: sourceB }, { generation: 80, playbackKey: sourceA }]) {
+      assert.equal(f.fileLoaded(stale), false);
+      assert.equal(f.playbackRestart(stale), false);
+    }
+    assert.equal(f.player.state.media.isFileLoaded, false);
+    assert.equal(f.loading.isLoading.value, true);
+    assert.deepEqual(f.started, []);
+    assert.equal(f.fileLoaded(identity), true);
+    assert.equal(f.player.state.media.isFileLoaded, true);
+    assert.equal(f.player.state.media.lastLoadedUrl, sourceB);
+    assert.equal(f.loading.isLoading.value, false);
+    assert.deepEqual(f.started, [{ url: sourceB, position: 15 }]);
+    assert.equal(f.playbackRestart(identity), true);
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+  } finally { f.dispose(); }
+});
+
+test("cancelled source snapshots and playback notifications cannot revive playback", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const identity = { generation: 81, playbackKey: sourceB };
+    const requestId = f.loads[0].requestId;
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 15, requestId });
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+    f.flow.onPlaybackLoadCancelled({ ...identity, requestId });
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Late cancelled failure" });
+    assert.equal(f.fileLoaded(identity), false);
+    assert.equal(f.playbackRestart(identity), false);
+    assert.equal(f.fileLoaded(null), false);
+    assert.equal(f.player.state.media.isFileLoaded, false);
+    assert.equal(f.player.state.media.lastLoadedUrl, "");
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.flow.pendingResume.value, null);
+    assert.deepEqual(f.started, []);
+
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceC, error: null, revision: 140 });
+    assert.equal(f.loading.isLoading.value, false, "an unidentified snapshot cannot revive a retired load");
+    f.flow.onPlaybackLoadStarted({ generation: 82, playbackKey: sourceC, requestId: null, revision: 140 });
+    assert.equal(f.loading.isLoading.value, true, "a different external source is not suppressed");
+    assert.equal(f.loading.loadingUrl.value, sourceC);
+    f.flow.onPlaybackLoadPrepared({ generation: 82, playbackKey: sourceC, resumePosition: 20, requestId: null });
+    assert.equal(f.fileLoaded({ generation: 82, playbackKey: sourceC }), true);
+    assert.deepEqual(f.started, [{ url: sourceC, position: 20 }]);
+  } finally { f.dispose(); }
+});
+
+test("a new local intent permits the same source after cancellation", async () => {
+  const f = fixture();
+  try {
+    f.flow.onPlaybackLoadPrepared({ generation: 83, playbackKey: sourceB, resumePosition: 10, requestId: null });
+    f.flow.onPlaybackLoadCancelled({ generation: 83, playbackKey: sourceB, requestId: null });
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const identity = { generation: 84, playbackKey: sourceB };
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 25, requestId: f.loads[0].requestId });
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null });
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.fileLoaded(identity), true);
+    assert.deepEqual(f.started, [{ url: sourceB, position: 25 }]);
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+  } finally { f.dispose(); }
+});
+
+test("a local source failure retains identity for Stop to retire late playback notifications", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const identity = { generation: 85, playbackKey: sourceB };
+    const requestId = f.loads[0].requestId;
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 15, requestId });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Source failed" });
+    assert.equal(f.loading.loadError.value, "Source failed");
+    assert.equal(f.flow.acceptPlaybackEvent(identity), true, "an uncancelled playlist may recover in its generation");
+    f.flow.onPlaybackLoadCancelled({ ...identity, requestId });
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.fileLoaded(identity), false);
+    assert.equal(f.playbackRestart(identity), false);
+    assert.equal(f.player.state.media.isFileLoaded, false);
+    assert.deepEqual(f.started, []);
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+    assert.equal(f.loading.isLoading.value, false);
+  } finally { f.dispose(); }
+});
+
+test("an older external prepared event cannot overwrite a newer same-URL identity", async () => {
+  const f = fixture();
+  try {
+    f.flow.onPlaybackLoadPrepared({ generation: 2, playbackKey: sourceB, resumePosition: 20, requestId: null });
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 10, requestId: null });
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    assert.deepEqual(f.flow.pendingResume.value, { url: sourceB, position: 20 });
+    assert.equal(f.flow.acceptPlaybackEvent({ generation: 1, playbackKey: sourceB }), false);
+    assert.equal(f.fileLoaded({ generation: 2, playbackKey: sourceB }), true);
+    assert.deepEqual(f.started, [{ url: sourceB, position: 20 }]);
+
+    const opening = f.flow.playPath(sourceC);
+    await settle();
+    f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 10, requestId: null });
+    assert.equal(f.player.state.media.url, sourceC, "a new UI intent keeps the accepted generation watermark");
+    assert.equal(f.loading.loadingUrl.value, sourceC);
+    assert.equal(f.loading.isLoading.value, true);
+    f.loads[0].resolve(result(sourceC));
+    await opening;
+  } finally { f.dispose(); }
+});
+
+test("external cancellation before prepared ends loading without treating an idle snapshot as cancellation", async () => {
+  const f = fixture();
+  try {
+    const identity = { generation: 100, playbackKey: sourceB };
+    f.flow.onPlaybackLoadStarted({ ...identity, requestId: null, revision: 200 });
+    f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null, revision: 200 });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 201 });
+    assert.equal(f.loading.isLoading.value, true, "command acceptance does not complete an open");
+    assert.equal(f.fileLoaded(identity), false, "started does not authorize file-loaded");
+    f.flow.onPlaybackLoadCancelled({ ...identity, requestId: null });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 202 });
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadError.value, "");
+    assert.equal(f.player.state.media.isFileLoaded, false);
+    assert.deepEqual(f.started, []);
+  } finally { f.dispose(); }
+});
+
+test("a new external start reveals a same-URL early failure even when the snapshot arrived first", async () => {
+  for (const delayedStart of [false, true]) {
+    const f = fixture();
+    try {
+      f.flow.onPlaybackLoadStarted({ generation: 101, playbackKey: sourceB, requestId: null, revision: 210 });
+      f.flow.onPlaybackLoadCancelled({ generation: 101, playbackKey: sourceB, requestId: null });
+      const next = { generation: 102, playbackKey: sourceB, requestId: null, revision: 220 };
+      if (!delayedStart) f.flow.onPlaybackLoadStarted(next);
+      f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null, revision: 220 });
+      f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "New remote source preparation failed", revision: 222 });
+      if (delayedStart) {
+        assert.equal(f.loading.loadError.value, "", "the cancelled key remains guarded until its new start is identified");
+        f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null, revision: 221 });
+        f.flow.onPlaybackLoadStarted(next);
+      }
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.loading.loadError.value, "New remote source preparation failed");
+      assert.equal(f.loading.failedUrl.value, sourceB);
+      assert.equal(f.fileLoaded({ generation: 102, playbackKey: sourceB }), false);
+      assert.deepEqual(f.started, []);
+    } finally { f.dispose(); }
+  }
+});
+
+test("old starts, cancellations and snapshots cannot alter a newer same-URL external attempt", async () => {
+  const f = fixture();
+  try {
+    const old = { generation: 103, playbackKey: sourceB, requestId: null, revision: 230 };
+    f.flow.onPlaybackLoadStarted(old);
+    f.flow.onPlaybackLoadCancelled(old);
+    const next = { generation: 104, playbackKey: sourceB, requestId: null, revision: 240 };
+    f.flow.onPlaybackLoadStarted(next);
+    f.flow.onPlaybackLoadStarted(old);
+    f.flow.onPlaybackLoadCancelled(old);
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Old attempt failed", revision: 235 });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 239 });
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    assert.equal(f.loading.loadError.value, "");
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 25 });
+    f.flow.onPlaybackLoadPrepared({ ...old, resumePosition: 10 });
+    assert.deepEqual(f.flow.pendingResume.value, { url: sourceB, position: 25 });
+    assert.equal(f.fileLoaded({ generation: 103, playbackKey: sourceB }), false);
+    assert.equal(f.fileLoaded(next), true);
+    assert.deepEqual(f.started, [{ url: sourceB, position: 25 }]);
+    assert.equal(f.loading.isLoading.value, false);
+  } finally { f.dispose(); }
+});
+
+test("completed playback cannot be put back into loading by delayed started events or loading snapshots", async () => {
+  for (const delayedStart of [false, true]) {
+    const f = fixture();
+    try {
+      const identity = { generation: 105, playbackKey: sourceB };
+      const start = { ...identity, requestId: null, revision: 250 };
+      if (!delayedStart) f.flow.onPlaybackLoadStarted(start);
+      f.flow.onPlaybackLoadPrepared({ ...identity, requestId: null, resumePosition: 30 });
+      assert.equal(f.fileLoaded(identity), true);
+      assert.equal(f.loading.isLoading.value, false);
+      if (delayedStart) f.flow.onPlaybackLoadStarted(start);
+      f.flow.onPlaybackLoadStarted({ ...start, revision: 251 });
+      f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null, revision: 252 });
+      f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 253 });
+      assert.equal(f.loading.isLoading.value, false);
+      assert.equal(f.loading.loadError.value, "");
+      assert.equal(f.flow.pendingResume.value, null);
+      assert.equal(f.player.state.media.isFileLoaded, true);
+      assert.deepEqual(f.started, [{ url: sourceB, position: 30 }]);
+    } finally { f.dispose(); }
+  }
+});
+
+test("a known external generation completing while a newer local intent awaits admission cannot retire that intent", async () => {
+  const f = fixture();
+  try {
+    const previous = { generation: 106, playbackKey: sourceB, requestId: null, revision: 260 };
+    f.flow.onPlaybackLoadStarted(previous);
+    const opening = f.flow.playPath(sourceC);
+    await settle();
+    f.flow.onPlaybackLoadStarted({ ...previous, revision: 261 });
+    f.flow.onPlaybackLoadPrepared({ ...previous, resumePosition: 10 });
+    f.flow.onPlaybackLoadCancelled(previous);
+    assert.equal(f.player.state.media.url, sourceC);
+    assert.equal(f.loading.isLoading.value, true);
+    assert.equal(f.loading.loadingUrl.value, sourceC);
+    assert.equal(f.flow.pendingResume.value, null);
+    const next = { generation: 107, playbackKey: sourceC, requestId: f.loads[0].requestId! };
+    f.flow.onPlaybackLoadStarted({ ...next, revision: 270 });
+    f.flow.onPlaybackLoadPrepared({ ...next, resumePosition: 15 });
+    assert.equal(f.fileLoaded(next), true);
+    f.loads[0].resolve(result(sourceC));
+    await opening;
+    assert.deepEqual(f.started, [{ url: sourceC, position: 15 }]);
+    assert.equal(f.loading.loadError.value, "");
+  } finally { f.dispose(); }
+});
+
+test("same-generation canonical started updates replay a newer canonical preparation failure", async () => {
+  const f = fixture();
+  try {
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const requestId = f.loads[0].requestId!;
+    f.flow.onPlaybackLoadStarted({ generation: 108, playbackKey: sourceB, requestId, revision: 280 });
+    f.flow.onSourceLoadState({ loading: false, loadingKey: sourceC, error: "Canonical source failed", revision: 292 });
+    assert.equal(f.loading.loadError.value, "");
+    f.flow.onPlaybackLoadStarted({ generation: 108, playbackKey: sourceC, requestId, revision: 291 });
+    assert.equal(f.player.state.media.url, sourceC);
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.failedUrl.value, sourceC);
+    assert.equal(f.loading.loadError.value, "Canonical source failed");
+    f.flow.onPlaybackLoadStarted({ generation: 108, playbackKey: sourceB, requestId, revision: 280 });
+    assert.equal(f.player.state.media.url, sourceC, "a delayed raw-key start cannot undo a canonical phase update");
+    assert.equal(f.loading.failedUrl.value, sourceC);
+    f.flow.onPlaybackLoadCancelled({ generation: 108, playbackKey: sourceC, requestId });
+    assert.equal(f.loading.loadError.value, "");
+    f.loads[0].resolve(supersededResult());
+    await opening;
+    assert.deepEqual(f.started, []);
+  } finally { f.dispose(); }
+});
+
+test("an unknown newer external start retires a local confirmation and can be cancelled before prepared", async () => {
+  const confirmation = deferred<{ shouldCreate: boolean; name: string }>();
+  const f = fixture({ confirmation });
+  try {
+    const selected = f.flow.openSelectedPaths([sourceB, sourceC]);
+    await settle();
+    f.preparations[0].resolve(action);
+    await settle();
+    const external = { generation: 109, playbackKey: sourceA, requestId: "remote-client-42", revision: 300 };
+    f.flow.onPlaybackLoadStarted(external);
+    f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null, revision: 301 });
+    assert.equal(f.loading.isLoading.value, true);
+    f.flow.onPlaybackLoadCancelled(external);
+    confirmation.resolve({ shouldCreate: true, name: "Old local selection" });
+    await selected;
+    assert.equal(f.continuations.length, 0);
+    assert.equal(f.loading.isLoading.value, false);
+    assert.equal(f.loading.loadError.value, "");
+    assert.deepEqual(f.started, []);
+  } finally { f.dispose(); }
+});

@@ -1,0 +1,409 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+    inputs:
+      build_packages:
+        description: "Build Linux, Windows, and macOS packages"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-24.04
+    outputs:
+      frontend: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.frontend }}
+      backend: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.filter.outputs.backend }}
+      build: ${{ github.event_name == 'workflow_dispatch' && (inputs.build_packages && 'true' || 'false') || steps.filter.outputs.build }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Detect changed paths
+        id: filter
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            frontend:
+              - 'src/**'
+              - 'tests/**'
+              - 'public/**'
+              - 'scripts/**'
+              - 'index.html'
+              - 'remote.html'
+              - 'vite.config.*'
+              - 'tsconfig*.json'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'bun.lock'
+              - '.github/actions/**'
+              - '.github/workflows/ci.yml'
+            backend:
+              - 'src-tauri/**'
+              - 'scripts/sync_version.mjs'
+              - 'scripts/check_*.mjs'
+              - 'scripts/setup_runtime_libs*'
+              - 'scripts/sync_runtime_libs.mjs'
+              - 'scripts/apply_runtime_libs.mjs'
+              - 'scripts/run_tauri.mjs'
+              - '.github/actions/**'
+              - '.github/workflows/ci.yml'
+            build:
+              - 'src/**'
+              - 'public/**'
+              - 'src-tauri/**'
+              - 'scripts/**'
+              - 'index.html'
+              - 'remote.html'
+              - 'vite.config.*'
+              - 'tsconfig*.json'
+              - 'package.json'
+              - 'pnpm-lock.yaml'
+              - 'pnpm-workspace.yaml'
+              - 'bun.lock'
+              - '.github/actions/**'
+              - '.github/workflows/ci.yml'
+
+  frontend-check:
+    name: Frontend Check
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ needs.changes.outputs.frontend == 'true' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Node.js and pnpm
+        uses: ./.github/actions/setup-node-pnpm
+
+      - name: Run version, contract, and regression checks
+        run: pnpm check:all
+
+      - name: Build frontend
+        run: pnpm build
+
+  backend-check-linux:
+    name: Backend Check (Linux)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Linux dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libssl-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libmpv-dev \
+            libavformat-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libswscale-dev \
+            libsmbclient-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: linux-check
+
+      - name: Cargo check & test backend
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          LOCK_FLAG=""
+          if [ -f src-tauri/Cargo.lock ]; then
+            LOCK_FLAG="--locked"
+          fi
+          cargo check $LOCK_FLAG --manifest-path src-tauri/Cargo.toml
+          cargo test $LOCK_FLAG --manifest-path src-tauri/Cargo.toml
+
+      - name: Verify generated protocol types
+        run: |
+          set -euo pipefail
+          LOCK_FLAG=""
+          if [ -f src-tauri/Cargo.lock ]; then
+            LOCK_FLAG="--locked"
+          fi
+          cargo run $LOCK_FLAG --manifest-path src-tauri/protocol/Cargo.toml --bin generate_protocol_types
+          git diff --exit-code -- src/core-client/generated
+
+  backend-check-windows:
+    name: Backend Check (Windows)
+    runs-on: windows-2022
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Setup Node.js and pnpm
+        uses: ./.github/actions/setup-node-pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: windows-check
+
+      - name: Prepare runtime libs
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MPV_TARGET_ARCH: x64
+        run: pnpm setup:libs:win -- --arch x64
+
+      - name: Cargo check backend
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          if (Test-Path "src-tauri/Cargo.lock") {
+            cargo check --locked --manifest-path src-tauri/Cargo.toml
+          } else {
+            cargo check --manifest-path src-tauri/Cargo.toml
+          }
+
+  backend-check-macos:
+    name: Backend Check (macOS)
+    runs-on: macos-15
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    timeout-minutes: 20
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: macos-check
+
+      - name: Prepare stub runtime libs for build.rs/tauri checks
+        run: |
+          mkdir -p src-tauri/libs/mpv
+          touch src-tauri/libs/mpv/libmpv.2.dylib
+          ln -sf libmpv.2.dylib src-tauri/libs/mpv/libmpv.dylib
+          mkdir -p dist
+
+      - name: Cargo check backend
+        run: |
+          set -euo pipefail
+          LOCK_FLAG=""
+          if [ -f src-tauri/Cargo.lock ]; then
+            LOCK_FLAG="--locked"
+          fi
+          cargo check $LOCK_FLAG --manifest-path src-tauri/Cargo.toml
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'workflow_dispatch' &&
+        needs.changes.outputs.build == 'true' &&
+        contains(fromJson('["success","skipped"]'), needs.frontend-check.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-linux.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-windows.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-macos.result)
+      }}
+    needs:
+      - changes
+      - frontend-check
+      - backend-check-linux
+      - backend-check-windows
+      - backend-check-macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build Nira Linux bundles (shared steps)
+        uses: ./.github/actions/release-build-linux
+        with:
+          github_token: ${{ github.token }}
+
+      - name: Stage build artifacts
+        run: |
+          set -euo pipefail
+          LABEL="ci-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          node ./scripts/package_release_assets.mjs \
+            --platform linux \
+            --arch "${{ matrix.arch }}" \
+            --label "$LABEL" \
+            --out-dir release
+
+      - name: Upload Linux build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-linux-${{ matrix.arch }}-wayland-ci
+          path: release/*
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (x64)
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'workflow_dispatch' &&
+        needs.changes.outputs.build == 'true' &&
+        contains(fromJson('["success","skipped"]'), needs.frontend-check.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-linux.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-windows.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-macos.result)
+      }}
+    needs:
+      - changes
+      - frontend-check
+      - backend-check-linux
+      - backend-check-windows
+      - backend-check-macos
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build Nira Windows bundle (shared steps)
+        uses: ./.github/actions/release-build-windows
+        with:
+          arch: x64
+          github_token: ${{ github.token }}
+
+      - name: Stage build artifacts
+        shell: pwsh
+        run: |
+          $label = "ci-$env:GITHUB_RUN_NUMBER-$($env:GITHUB_SHA.Substring(0, 7))"
+          node ./scripts/package_windows_portable.mjs `
+            --no-target `
+            --profile release `
+            --out-dir release `
+            --label $label `
+            --arch x64 `
+            --include-nsis `
+            --strict-nsis
+
+      - name: Upload Windows build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-windows-x64-ci
+          path: release/*
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event_name == 'workflow_dispatch' &&
+        needs.changes.outputs.build == 'true' &&
+        contains(fromJson('["success","skipped"]'), needs.frontend-check.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-linux.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-windows.result) &&
+        contains(fromJson('["success","skipped"]'), needs.backend-check-macos.result)
+      }}
+    needs:
+      - changes
+      - frontend-check
+      - backend-check-linux
+      - backend-check-windows
+      - backend-check-macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            deployment_target: "13.0"
+          - runner: macos-15-intel
+            arch: x64
+            deployment_target: "13.0"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build Nira App (shared steps)
+        uses: ./.github/actions/release-build-macos
+        with:
+          arch: ${{ matrix.arch }}
+          deployment_target: ${{ matrix.deployment_target }}
+          github_token: ${{ github.token }}
+
+      - name: Stage build artifacts
+        run: |
+          set -euo pipefail
+          LABEL="ci-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          node ./scripts/package_release_assets.mjs \
+            --platform darwin \
+            --arch "${{ matrix.arch }}" \
+            --label "$LABEL" \
+            --out-dir release
+
+      - name: Upload macOS build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-macos-${{ matrix.arch }}-ci
+          path: release/*
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 14

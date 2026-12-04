@@ -1,0 +1,530 @@
+use crate::store::media_db;
+use crate::store::play_history::PlayHistoryEntry;
+use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
+
+const RESUME_FROM_START_THRESHOLD: f64 = 0.99;
+
+fn resolve_resume_position_from_history(
+    history: Option<(f64, f64)>,
+    skip_intro_seconds: f64,
+) -> f64 {
+    let skip_intro_seconds = if skip_intro_seconds.is_finite() {
+        skip_intro_seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let resume_position = match history {
+        Some((last_position, duration)) => {
+            let last_position = if last_position.is_finite() {
+                last_position.max(0.0)
+            } else {
+                0.0
+            };
+            if duration.is_finite()
+                && duration > 0.0
+                && last_position / duration > RESUME_FROM_START_THRESHOLD
+            {
+                0.0
+            } else {
+                last_position
+            }
+        }
+        None => 0.0,
+    };
+    resume_position.max(skip_intro_seconds)
+}
+
+const PLAY_HISTORY_UPSERT_SQL: &str = "INSERT INTO play_history (
+         id,
+         path,
+         title,
+         last_position,
+         duration,
+         last_played_at,
+         is_pinned,
+         is_live_playback,
+         external_audio,
+         external_sub,
+         created_at,
+         updated_at,
+         record_version,
+         last_modified_by_device_id,
+         sync_status
+     )
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, 1)
+     ON CONFLICT(path) DO UPDATE SET
+         title = excluded.title,
+         last_position = excluded.last_position,
+         duration = excluded.duration,
+         last_played_at = excluded.last_played_at,
+         is_pinned = excluded.is_pinned,
+         is_live_playback = excluded.is_live_playback,
+         external_audio = excluded.external_audio,
+         external_sub = excluded.external_sub,
+         updated_at = excluded.updated_at,
+         record_version = play_history.record_version + 1,
+         last_modified_by_device_id = excluded.last_modified_by_device_id,
+         sync_status = 1";
+
+const PLAY_HISTORY_PROGRESS_UPSERT_SQL: &str = "INSERT INTO play_history (
+         id,
+         path,
+         title,
+         last_position,
+         duration,
+         last_played_at,
+         is_pinned,
+         is_live_playback,
+         external_audio,
+         external_sub,
+         created_at,
+         updated_at,
+         record_version,
+         last_modified_by_device_id,
+         sync_status
+     )
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, 1)
+     ON CONFLICT(path) DO UPDATE SET
+         title = CASE
+             WHEN play_history.title = '' THEN excluded.title
+             ELSE play_history.title
+         END,
+         last_position = excluded.last_position,
+         duration = excluded.duration,
+         last_played_at = excluded.last_played_at,
+         is_live_playback = excluded.is_live_playback,
+         updated_at = excluded.updated_at,
+         record_version = play_history.record_version + 1,
+         last_modified_by_device_id = excluded.last_modified_by_device_id,
+         sync_status = 1";
+
+const TOMBSTONE_UPSERT_SQL: &str = "INSERT INTO sync_tombstones (
+         id,
+         entity_type,
+         entity_id,
+         payload,
+         deleted_at,
+         record_version,
+         last_modified_by_device_id,
+         sync_status
+     )
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 2)
+     ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+         payload = excluded.payload,
+         deleted_at = excluded.deleted_at,
+         record_version = excluded.record_version,
+         last_modified_by_device_id = excluded.last_modified_by_device_id,
+         sync_status = 2";
+
+#[derive(Clone)]
+struct DeleteCandidate {
+    id: String,
+    payload: String,
+    record_version: i64,
+}
+
+fn serialize_external_tracks(tracks: &[String]) -> String {
+    serde_json::to_string(tracks).unwrap_or_else(|_| "[]".into())
+}
+
+fn parse_external_tracks(value: String) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(&value).unwrap_or_default()
+}
+
+fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>, String> {
+    rows.map(|row| row.map_err(|e| e.to_string())).collect()
+}
+
+fn touch_sync_state(tx: &Transaction<'_>, scope: &str, now: i64) -> Result<(), String> {
+    tx.execute(
+        "UPDATE sync_state
+         SET updated_at = ?1
+         WHERE scope = ?2",
+        params![now, scope],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn delete_rows_by_ids(tx: &Transaction<'_>, table: &str, ids: &[String]) -> Result<(), String> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let placeholders = std::iter::repeat("?")
+        .take(ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("DELETE FROM {table} WHERE id IN ({placeholders})");
+    tx.execute(&sql, params_from_iter(ids.iter()))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_tombstones(
+    tx: &Transaction<'_>,
+    entity_type: &str,
+    rows: &[DeleteCandidate],
+    device_id: &str,
+    deleted_at: i64,
+) -> Result<(), String> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare(TOMBSTONE_UPSERT_SQL)
+        .map_err(|e| e.to_string())?;
+    for row in rows {
+        let record_version = row.record_version.saturating_add(1);
+        stmt.execute(params![
+            format!("{entity_type}:{}", row.id),
+            entity_type,
+            row.id,
+            row.payload,
+            deleted_at,
+            record_version,
+            device_id,
+        ])
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn select_play_history_delete_candidates(
+    tx: &Transaction<'_>,
+    entries: &[PlayHistoryEntry],
+) -> Result<Vec<DeleteCandidate>, String> {
+    if entries.is_empty() {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, path, record_version
+                 FROM play_history",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let path: String = row.get(1)?;
+                let payload = serde_json::json!({ "path": path }).to_string();
+                Ok(DeleteCandidate {
+                    id: row.get(0)?,
+                    payload,
+                    record_version: row.get(2)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        return collect_rows(rows);
+    }
+
+    let placeholders = std::iter::repeat("?")
+        .take(entries.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT id, path, record_version
+         FROM play_history
+         WHERE path NOT IN ({placeholders})"
+    );
+    let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(
+            params_from_iter(entries.iter().map(|entry| &entry.path)),
+            |row| {
+                let path: String = row.get(1)?;
+                let payload = serde_json::json!({ "path": path }).to_string();
+                Ok(DeleteCandidate {
+                    id: row.get(0)?,
+                    payload,
+                    record_version: row.get(2)?,
+                })
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    collect_rows(rows)
+}
+
+pub(super) fn trim_play_history(tx: &Transaction<'_>, device_id: &str, now: i64) -> Result<(), String> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT id, path, record_version
+             FROM play_history
+             WHERE id NOT IN (
+                 SELECT id
+                 FROM play_history
+                 ORDER BY is_pinned DESC, last_played_at DESC
+                 LIMIT ?1
+             )",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([media_db::MAX_PLAY_HISTORY], |row| {
+            let path: String = row.get(1)?;
+            let payload = serde_json::json!({ "path": path }).to_string();
+            Ok(DeleteCandidate {
+                id: row.get(0)?,
+                payload,
+                record_version: row.get(2)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    let candidates = collect_rows(rows)?;
+
+    write_tombstones(tx, "play_history", &candidates, device_id, now)?;
+    let ids = candidates
+        .into_iter()
+        .map(|item| item.id)
+        .collect::<Vec<_>>();
+    delete_rows_by_ids(tx, "play_history", &ids)?;
+    Ok(())
+}
+
+fn upsert_play_history_entries(
+    tx: &Transaction<'_>,
+    entries: &[PlayHistoryEntry],
+    device_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    let mut stmt = tx
+        .prepare(PLAY_HISTORY_UPSERT_SQL)
+        .map_err(|e| e.to_string())?;
+    for entry in entries {
+        stmt.execute(params![
+            media_db::normalize_uuid_or_new(&entry.id),
+            entry.path,
+            entry.title,
+            entry.last_position,
+            entry.duration,
+            entry.last_played_at,
+            entry.is_pinned,
+            entry.is_live_playback,
+            serialize_external_tracks(&entry.external_audio_tracks),
+            serialize_external_tracks(&entry.external_sub_tracks),
+            now,
+            now,
+            device_id,
+        ])
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn upsert_play_history_progress_entry(
+    tx: &Transaction<'_>,
+    entry: &PlayHistoryEntry,
+    device_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    tx.execute(
+        PLAY_HISTORY_PROGRESS_UPSERT_SQL,
+        params![
+            media_db::normalize_uuid_or_new(&entry.id),
+            entry.path,
+            entry.title,
+            entry.last_position,
+            entry.duration,
+            entry.last_played_at,
+            entry.is_pinned,
+            entry.is_live_playback,
+            serialize_external_tracks(&entry.external_audio_tracks),
+            serialize_external_tracks(&entry.external_sub_tracks),
+            now,
+            now,
+            device_id,
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn delete_play_history_except(
+    tx: &Transaction<'_>,
+    entries: &[PlayHistoryEntry],
+    device_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    let candidates = select_play_history_delete_candidates(tx, entries)?;
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    write_tombstones(tx, "play_history", &candidates, device_id, now)?;
+    let ids = candidates
+        .into_iter()
+        .map(|item| item.id)
+        .collect::<Vec<_>>();
+    delete_rows_by_ids(tx, "play_history", &ids)?;
+    Ok(())
+}
+
+pub fn load_play_history(app: &tauri::AppHandle) -> Result<Vec<PlayHistoryEntry>, String> {
+    let conn = media_db::open_db(app)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, path, title, last_position, duration, last_played_at, is_pinned, is_live_playback, external_audio, external_sub
+             FROM play_history
+             ORDER BY is_pinned DESC, last_played_at DESC
+             LIMIT ?1",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([media_db::MAX_PLAY_HISTORY], |row| {
+            Ok(PlayHistoryEntry {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                title: row.get(2)?,
+                last_position: row.get(3)?,
+                duration: row.get(4)?,
+                last_played_at: row.get(5)?,
+                is_pinned: row.get(6)?,
+                is_live_playback: row.get(7)?,
+                external_audio_tracks: parse_external_tracks(row.get(8)?),
+                external_sub_tracks: parse_external_tracks(row.get(9)?),
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    collect_rows(rows)
+}
+
+pub fn resolve_resume_position(
+    app: &tauri::AppHandle,
+    path: &str,
+    skip_intro_seconds: f64,
+) -> Result<f64, String> {
+    let conn = media_db::open_db(app)?;
+    let history = conn
+        .query_row(
+            "SELECT last_position, duration FROM play_history WHERE path = ?1",
+            [path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(resolve_resume_position_from_history(
+        history,
+        skip_intro_seconds,
+    ))
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::resolve_resume_position_from_history;
+
+    #[test]
+    fn applies_skip_intro_with_or_without_history() {
+        assert_eq!(resolve_resume_position_from_history(None, 12.0), 12.0);
+        assert_eq!(
+            resolve_resume_position_from_history(Some((0.0, 120.0)), 12.0),
+            12.0,
+        );
+        assert_eq!(
+            resolve_resume_position_from_history(Some((5.0, 120.0)), 12.0),
+            12.0,
+        );
+        assert_eq!(
+            resolve_resume_position_from_history(Some((30.0, 120.0)), 12.0),
+            30.0,
+        );
+    }
+
+    #[test]
+    fn restarts_nearly_completed_media() {
+        assert_eq!(
+            resolve_resume_position_from_history(Some((99.5, 100.0)), 0.0),
+            0.0,
+        );
+        assert_eq!(
+            resolve_resume_position_from_history(Some((99.0, 100.0)), 0.0),
+            99.0,
+        );
+        assert_eq!(
+            resolve_resume_position_from_history(Some((99.5, 100.0)), 12.0),
+            12.0,
+        );
+    }
+}
+
+#[cfg(test)]
+mod track_preference_tests {
+    use super::*;
+    use crate::protocol::PlaybackSnapshotDto;
+    use crate::store::track_preferences::{save_to_connection, TrackKind};
+
+    #[test]
+    fn stale_history_and_progress_updates_preserve_core_track_preferences() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        media_db::ensure_schema(&mut conn).unwrap();
+        let snapshot = PlaybackSnapshotDto { playback_key: Some("video".into()), ..Default::default() };
+        save_to_connection(&mut conn, &snapshot, TrackKind::Audio, 2, Some("dub.mka"), "device").unwrap();
+        save_to_connection(&mut conn, &snapshot, TrackKind::Subtitle, 0, None, "device").unwrap();
+        let entry: PlayHistoryEntry = serde_json::from_value(serde_json::json!({
+            "path": "video", "lastPosition": 50, "duration": 120, "lastPlayedAt": 1,
+        })).unwrap();
+        let tx = conn.transaction().unwrap();
+        upsert_play_history_entries(&tx, &[entry.clone()], "device", 2).unwrap();
+        upsert_play_history_progress_entry(&tx, &entry, "device", 3).unwrap();
+        tx.commit().unwrap();
+        let selection: (Option<i64>, Option<i64>, Option<String>, f64) = conn.query_row(
+            "SELECT selected_audio_track_id, selected_subtitle_track_id, selected_audio_track_path,
+                    last_position FROM play_history WHERE path = 'video'", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(selection, (Some(2), Some(0), Some("dub.mka".into()), 50.0));
+        let tx = conn.transaction().unwrap();
+        delete_play_history_except(&tx, &[], "device", 4).unwrap();
+        tx.commit().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM play_history", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+pub fn save_play_history(
+    app: &tauri::AppHandle,
+    entries: Vec<PlayHistoryEntry>,
+) -> Result<(), String> {
+    let mut conn = media_db::open_db(app)?;
+    let device_id = media_db::local_device_id(&conn)?;
+    let now = media_db::now_millis();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+
+    upsert_play_history_entries(&tx, &entries, &device_id, now)?;
+    delete_play_history_except(&tx, &entries, &device_id, now)?;
+    trim_play_history(&tx, &device_id, now)?;
+
+    touch_sync_state(&tx, "play_history", now)?;
+    touch_sync_state(&tx, "tombstones", now)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_play_history_entry(
+    app: &tauri::AppHandle,
+    entry: PlayHistoryEntry,
+) -> Result<(), String> {
+    let mut conn = media_db::open_db(app)?;
+    let device_id = media_db::local_device_id(&conn)?;
+    let now = media_db::now_millis();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+
+    upsert_play_history_entries(&tx, &[entry], &device_id, now)?;
+    trim_play_history(&tx, &device_id, now)?;
+
+    touch_sync_state(&tx, "play_history", now)?;
+    touch_sync_state(&tx, "tombstones", now)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_play_history_progress_entry(
+    app: &tauri::AppHandle,
+    entry: PlayHistoryEntry,
+) -> Result<(), String> {
+    let mut conn = media_db::open_db(app)?;
+    let device_id = media_db::local_device_id(&conn)?;
+    let now = media_db::now_millis();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+
+    upsert_play_history_progress_entry(&tx, &entry, &device_id, now)?;
+    trim_play_history(&tx, &device_id, now)?;
+
+    touch_sync_state(&tx, "play_history", now)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}

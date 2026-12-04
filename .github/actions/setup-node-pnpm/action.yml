@@ -1,0 +1,50 @@
+name: "Setup Node.js and pnpm"
+description: "Install Node.js LTS, pnpm (from packageManager), and project dependencies"
+
+inputs:
+  node_version:
+    description: "Node.js version"
+    required: false
+    default: "22"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v4
+      with:
+        run_install: false
+
+    - name: Setup Node.js (with pnpm cache)
+      if: ${{ hashFiles('pnpm-lock.yaml') != '' }}
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node_version }}
+        cache: pnpm
+
+    - name: Setup Node.js
+      if: ${{ hashFiles('pnpm-lock.yaml') == '' }}
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node_version }}
+
+    - name: Install pnpm dependencies
+      if: ${{ runner.os != 'Windows' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -f pnpm-lock.yaml ]; then
+          pnpm install --frozen-lockfile --ignore-scripts
+        else
+          pnpm install --no-frozen-lockfile --ignore-scripts
+        fi
+
+    - name: Install pnpm dependencies (Windows)
+      if: ${{ runner.os == 'Windows' }}
+      shell: pwsh
+      run: |
+        if (Test-Path "pnpm-lock.yaml") {
+          pnpm install --frozen-lockfile --ignore-scripts
+        } else {
+          pnpm install --no-frozen-lockfile --ignore-scripts
+        }

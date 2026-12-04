@@ -1,0 +1,42 @@
+export type PlaylistEntry = {
+    coreEntryId?: string;
+    path: string;
+    title?: string;
+    iconUrl?: string;
+    addedAt: number;
+};
+
+export type Playlist = {
+    id: string;
+    coreRevision?: number;
+    entryCount?: number;
+    name: string;
+    entries: PlaylistEntry[];
+    createdAt: number;
+};
+
+export const FAVORITES_PLAYLIST_ID = "favorites";
+export const LEGACY_FAVOURITE_PLAYLIST_ID = "favourite";
+export const FAVORITES_PLAYLIST_NAME = "Favorites";
+
+export type PlaylistLoopMode = "list" | "shuffle";
+
+export type PlaylistSortMode = "name" | "added";
+
+export type PlaylistTab = "related" | "folder" | "favorites" | "playlists";
+
+/** A sidebar row: playlist entries, favorites and contextual folder/related items. */
+export type PlaylistEntryRow = {
+    coreEntryId?: string;
+    path: string;
+    title?: string;
+    iconUrl?: string;
+    addedAt?: number;
+    playedRatio?: number;
+    cue?: string | null;
+};
+
+export type PlaylistScrollState = {
+    list: number;
+    playlists: Record<string, number>;
+};

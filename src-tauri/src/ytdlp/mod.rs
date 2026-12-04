@@ -1,0 +1,1549 @@
+use log::{info, warn};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+use url::Url;
+
+mod error;
+mod settings;
+
+pub(crate) use error::format_failure_message;
+pub(crate) use settings::{store_runtime_settings, YtdlpFormatSettings, YtdlpSettings, YtdlpVideoCodec};
+
+const YTDLP_TIMEOUT: Duration = Duration::from_secs(60);
+const YTDLP_RESOLUTION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const DIRECT_STREAM_EXTENSIONS: &[&str] = &[
+    "m3u8", "mp4", "m4v", "mov", "mkv", "webm", "flv", "avi", "ts", "mp3", "m4a", "aac", "flac",
+    "wav", "ogg", "opus",
+];
+
+#[derive(Clone)]
+struct Candidate {
+    url: String,
+    headers: Vec<(String, String)>,
+    available_at: Option<i64>,
+    format_id: Option<String>,
+    protocol: Option<String>,
+    resolution: Option<String>,
+    score: i64,
+}
+
+pub(crate) struct ResolvedStream {
+    pub(crate) url: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) available_at: Option<i64>,
+}
+
+pub(crate) struct ResolvedMedia {
+    pub(crate) streams: Vec<ResolvedStream>,
+    pub(crate) title: Option<String>,
+    pub(crate) is_live_playback: bool,
+}
+
+pub(crate) struct ResolvedPlaylistEntry {
+    pub(crate) url: String,
+    pub(crate) title: Option<String>,
+}
+
+pub(crate) struct ResolvedPlaylist {
+    pub(crate) title: Option<String>,
+    pub(crate) entries: Vec<ResolvedPlaylistEntry>,
+}
+
+fn configured_binary(settings: &YtdlpSettings) -> Result<String, String> {
+    settings.binary.path.as_ref()
+        .filter(|path| !path.trim().is_empty())
+        .cloned()
+        .ok_or_else(|| "yt-dlp is not configured".to_string())
+}
+
+async fn run_extraction(
+    ytdl_path: String,
+    proxy_url: Option<String>,
+    cookies_from_browser: Option<String>,
+    format_selector: Option<String>,
+    raw_url: String,
+) -> Result<std::process::Output, String> {
+    run_with_cookie_retry(cookies_from_browser, move |browser| {
+        let ytdl_path = ytdl_path.clone();
+        let proxy_url = proxy_url.clone();
+        let format_selector = format_selector.clone();
+        let raw_url = raw_url.clone();
+        async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                match format_selector {
+                    Some(format) => run_ytdlp_command(&ytdl_path, proxy_url.as_deref(), browser.as_deref(), &format, &raw_url),
+                    None => run_ytdlp_playlist_command(&ytdl_path, proxy_url.as_deref(), browser.as_deref(), &raw_url),
+                }
+            }).await.map_err(|error| format!("yt-dlp worker failed: {error}"))?
+        }
+    }).await
+}
+
+fn checked_output(output: std::process::Output) -> Result<std::process::Output, String> {
+    if output.status.success() {
+        Ok(output)
+    } else {
+        Err(format!(
+            "yt-dlp exited with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+        ))
+    }
+}
+
+async fn run_with_cookie_retry<F, Fut>(
+    browser: Option<String>,
+    mut run: F,
+) -> Result<std::process::Output, String>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<std::process::Output, String>>,
+{
+    let first = run(browser.clone()).await;
+    let cookie_read_failed = first.as_ref().ok().is_some_and(|output| {
+        !output.status.success() && is_cookie_permission_error(&output.stderr)
+    });
+    let first = first.and_then(checked_output);
+    let first_error = match first {
+        Ok(output) => return Ok(output),
+        Err(error) => error,
+    };
+    warn!("yt-dlp: extraction failed: {}", redact_error_for_log(&first_error));
+    if browser.is_none() || !cookie_read_failed {
+        return Err(first_error);
+    }
+    warn!("yt-dlp: retrying without browser cookies");
+    match run(None).await.and_then(checked_output) {
+        Ok(output) => Ok(output),
+        Err(error) => {
+            warn!("yt-dlp: anonymous retry failed: {}", redact_error_for_log(&error));
+            Err(format!("{first_error}\n{error}"))
+        }
+    }
+}
+
+fn extraction_args(
+    proxy_url: Option<&str>,
+    browser: Option<&str>,
+    format_selector: Option<&str>,
+    raw_url: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["--ignore-config", "--simulate", "--dump-single-json"]
+        .into_iter().map(str::to_string).collect();
+    match format_selector {
+        Some(format) => args.extend(["--no-playlist".to_string(), "-f".to_string(), format.to_string()]),
+        None => args.push("--flat-playlist".to_string()),
+    }
+    if let Some(proxy_url) = proxy_url {
+        args.extend(["--proxy".to_string(), proxy_url.to_string()]);
+    }
+    if let Some(browser) = browser {
+        args.extend(["--cookies-from-browser".to_string(), browser.to_string()]);
+    }
+    args.extend(["--".to_string(), raw_url.to_string()]);
+    args
+}
+
+pub(crate) async fn resolve_playlist(
+    app: &AppHandle,
+    raw_url: &str,
+) -> Result<ResolvedPlaylist, String> {
+    let settings = settings::resolve(app);
+    let ytdl_path = configured_binary(&settings)?;
+    let proxy_url = crate::network::proxy::current_proxy_key(app)?;
+    let output = run_extraction(
+        ytdl_path, proxy_url, settings.cookies.browser, None, raw_url.to_string(),
+    ).await?;
+
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
+
+    let entries = extract_playlist_entries(&value);
+    if entries.is_empty() {
+        return Err("yt-dlp did not return any playlist entries".to_string());
+    }
+
+    let title = extract_media_title(&value);
+    info!(
+        "yt-dlp: resolved {} playlist entries title={:?}",
+        entries.len(),
+        title
+    );
+    Ok(ResolvedPlaylist { title, entries })
+}
+
+fn run_ytdlp_playlist_command(
+    ytdl_path: &str,
+    proxy_url: Option<&str>,
+    cookies_from_browser: Option<&str>,
+    raw_url: &str,
+) -> Result<std::process::Output, String> {
+    let mut command = Command::new(ytdl_path);
+    hide_windows_console(&mut command);
+    let args = extraction_args(proxy_url, cookies_from_browser, None, raw_url);
+    let log_args: Vec<_> = args.iter().map(|arg| {
+        if arg.contains("://") { redact_url(arg) } else { arg.clone() }
+    }).collect();
+    command.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    info!(
+        "yt-dlp: run {}",
+        format_command_for_log(ytdl_path, &log_args)
+    );
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("yt-dlp failed to start: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "yt-dlp stdout pipe is unavailable".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "yt-dlp stderr pipe is unavailable".to_string())?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let started_at = Instant::now();
+    let deadline = Instant::now() + YTDLP_TIMEOUT;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("yt-dlp wait failed: {error}"))?
+        {
+            let elapsed = started_at.elapsed();
+            info!("yt-dlp: playlist finished in {:.3}s", elapsed.as_secs_f64());
+            let stdout = stdout_reader
+                .join()
+                .map_err(|_| "yt-dlp stdout reader panicked".to_string())?
+                .map_err(|error| format!("yt-dlp stdout read failed: {error}"))?;
+            let stderr = stderr_reader
+                .join()
+                .map_err(|_| "yt-dlp stderr reader panicked".to_string())?
+                .map_err(|error| format!("yt-dlp stderr read failed: {error}"))?;
+            let output = std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+            info!(
+                "yt-dlp: playlist exit status={} stdout={}B stderr={}B",
+                output.status,
+                output.stdout.len(),
+                output.stderr.len()
+            );
+            return Ok(output);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            warn!(
+                "yt-dlp: playlist timed out after {:.3}s",
+                started_at.elapsed().as_secs_f64()
+            );
+            return Err(format!(
+                "yt-dlp timed out after {}s",
+                YTDLP_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn extract_playlist_entries(value: &Value) -> Vec<ResolvedPlaylistEntry> {
+    value
+        .get("entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let url = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .or_else(|| entry.get("webpage_url").and_then(Value::as_str))
+                .filter(|url| !url.is_empty())?;
+            let title = entry
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string);
+            Some(ResolvedPlaylistEntry {
+                url: url.to_string(),
+                title,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn resolve(app: &AppHandle, raw_url: &str) -> Result<Option<ResolvedMedia>, String> {
+    if !is_http_url(raw_url) {
+        return Ok(None);
+    }
+    if is_likely_direct_stream_url(raw_url) {
+        return Ok(None);
+    }
+
+    let settings = settings::resolve(app);
+    let ytdl_path = configured_binary(&settings)?;
+    let proxy_url = crate::network::proxy::current_proxy_key(app)?;
+    let context = CastResolutionContext::new(&settings, proxy_url.clone());
+    let format_selector = settings.format.selector();
+    let output = run_extraction(
+        ytdl_path, proxy_url, settings.cookies.browser.clone(), Some(format_selector), raw_url.to_string(),
+    ).await?;
+
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
+    let cast_streams = select_cast_streams(&value, &settings.format);
+    if let Some(streams) = cast_streams {
+        cache_cast_resolution(raw_url, &context, streams);
+    } else {
+        log::debug!("yt-dlp: no cast descriptor was produced during playback resolution");
+    }
+    let candidates = select_candidates(&value);
+    if candidates.is_empty() {
+        return Err("yt-dlp did not return a playable URL".to_string());
+    }
+    for candidate in &candidates {
+        log_selected_candidate("selected", candidate);
+    }
+    let is_live_playback = is_live_media(&value);
+    let title = extract_media_title(&value);
+
+    info!("yt-dlp: resolved {} playable stream(s)", candidates.len());
+    Ok(Some(ResolvedMedia {
+        streams: candidates
+            .into_iter()
+            .map(|candidate| ResolvedStream {
+                url: candidate.url,
+                headers: candidate.headers,
+                available_at: candidate.available_at,
+            })
+            .collect(),
+        title,
+        is_live_playback,
+    }))
+}
+
+/// Streams selected for a cast session. Receivers cannot mux DASH video and audio themselves, so
+/// separate streams are reported as such and remuxed by the media gateway before they leave the app.
+#[derive(Clone)]
+pub(crate) enum ResolvedCastStreams {
+    Single {
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    VideoAudio {
+        video_url: String,
+        audio_url: String,
+        video_headers: Vec<(String, String)>,
+        audio_headers: Vec<(String, String)>,
+        video_available_at: Option<i64>,
+        audio_available_at: Option<i64>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CastResolutionContext {
+    binary_path: Option<String>,
+    browser: Option<String>,
+    proxy_url: Option<String>,
+    format: YtdlpFormatSettings,
+}
+
+impl CastResolutionContext {
+    fn new(settings: &YtdlpSettings, proxy_url: Option<String>) -> Self {
+        Self {
+            binary_path: settings.binary.path.clone(),
+            browser: settings.cookies.browser.clone(),
+            proxy_url,
+            format: settings.format.clone(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CastResolutionCacheKey {
+    raw_url: String,
+    context: CastResolutionContext,
+}
+
+struct CachedCastResolution {
+    resolved_at: Instant,
+    streams: ResolvedCastStreams,
+}
+
+static YTDLP_CAST_RESOLUTION_CACHE: OnceLock<Mutex<HashMap<CastResolutionCacheKey, CachedCastResolution>>> =
+    OnceLock::new();
+
+pub(crate) async fn resolve_for_cast(
+    app: &AppHandle,
+    raw_url: &str,
+) -> Result<Option<ResolvedCastStreams>, String> {
+    if !is_http_url(raw_url) || is_likely_direct_stream_url(raw_url) {
+        return Ok(None);
+    }
+
+    let settings = settings::resolve(app);
+    let proxy_url = crate::network::proxy::current_proxy_key(app)?;
+    let context = CastResolutionContext::new(&settings, proxy_url.clone());
+    if let Some(streams) = cached_cast_resolution(raw_url, &context) {
+        info!("yt-dlp: reusing cast descriptor produced during playback resolution");
+        log_cast_stream_selection(&streams);
+        return Ok(Some(streams));
+    }
+
+    let ytdl_path = configured_binary(&settings)?;
+    let format_selector = settings.format.cast_selector();
+    let output = run_extraction(
+        ytdl_path, proxy_url, settings.cookies.browser.clone(), Some(format_selector), raw_url.to_string(),
+    ).await?;
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("yt-dlp returned invalid JSON: {error}"))?;
+    let streams = select_cast_streams(&value, &settings.format)
+        .ok_or_else(|| "yt-dlp did not return a castable URL".to_string())?;
+    cache_cast_resolution(raw_url, &context, streams.clone());
+    log_cast_stream_selection(&streams);
+    Ok(Some(streams))
+}
+
+fn log_cast_stream_selection(streams: &ResolvedCastStreams) {
+    match streams {
+        ResolvedCastStreams::Single { .. } => {
+            info!("yt-dlp: cast selected a combined stream");
+        }
+        ResolvedCastStreams::VideoAudio { .. } => {
+            info!("yt-dlp: cast selected separate video and audio streams for remuxing");
+        }
+    }
+}
+
+fn select_cast_streams(value: &Value, format: &YtdlpFormatSettings) -> Option<ResolvedCastStreams> {
+    let top_headers = parse_headers(value.get("http_headers"));
+    let requested: Vec<&Value> = value
+        .get("requested_formats")
+        .and_then(Value::as_array)
+        .map(|formats| formats.iter().collect())
+        .unwrap_or_default();
+    let video_only = requested
+        .iter()
+        .copied()
+        .find(|format| format_has_video(format) && !format_has_audio(format));
+    let requested_height = video_only
+        .and_then(|format| format.get("height"))
+        .and_then(Value::as_u64);
+    let keep_preferred_codec = video_only
+        .and_then(|video| video.get("vcodec"))
+        .and_then(Value::as_str)
+        .is_some_and(|codec| format.video_codec.matches(codec));
+
+    if let Some(candidate) = select_best_cast_combined_candidate(
+        value,
+        &top_headers,
+        format,
+        requested_height,
+        keep_preferred_codec,
+    ) {
+        info!("yt-dlp: cast prefers a compatible combined stream over remuxing");
+        log_selected_candidate("cast combined stream", &candidate);
+        return Some(ResolvedCastStreams::Single {
+            url: candidate.url,
+            headers: candidate.headers,
+        });
+    }
+
+    let requested_audio = requested
+        .iter()
+        .copied()
+        .find(|format| format_has_audio(format) && !format_has_video(format));
+    let audio_only = requested_audio.and_then(|audio| {
+        select_aac_audio_format(value)
+            .or(Some(audio))
+    });
+    if let (Some(video), Some(audio)) = (video_only, audio_only) {
+        let video_url = video.get("url").and_then(Value::as_str).filter(|url| is_http_url(url));
+        let audio_url = audio.get("url").and_then(Value::as_str).filter(|url| is_http_url(url));
+        if let (Some(video_url), Some(audio_url)) = (video_url, audio_url) {
+            log_selected_format("cast video stream", video);
+            log_selected_format("cast audio stream", audio);
+            return Some(ResolvedCastStreams::VideoAudio {
+                video_url: video_url.to_string(),
+                audio_url: audio_url.to_string(),
+                video_headers: merge_headers(
+                    &top_headers,
+                    &parse_headers(video.get("http_headers")),
+                ),
+                audio_headers: merge_headers(
+                    &top_headers,
+                    &parse_headers(audio.get("http_headers")),
+                ),
+                video_available_at: video.get("available_at").and_then(Value::as_i64),
+                audio_available_at: audio.get("available_at").and_then(Value::as_i64),
+            });
+        }
+    }
+
+    // Some extractors (notably live HLS channels) return a fully resolved stream only
+    // at the top level, without a `formats`/`requested_formats` array.  yt-dlp logs
+    // these as `format_id=<top-level>` (for example protocol `m3u8_native`).  Treat
+    // that URL as a single castable stream instead of rejecting it as non-castable.
+    if let Some(url) = value
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| is_http_url(url))
+    {
+        let protocol = value
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let is_hls = protocol.contains("m3u8") || url.to_ascii_lowercase().contains(".m3u8");
+        if is_hls {
+            return Some(ResolvedCastStreams::Single {
+                url: url.to_string(),
+                headers: top_headers,
+            });
+        }
+    }
+
+    None
+}
+
+fn select_best_cast_combined_candidate(
+    value: &Value,
+    top_headers: &[(String, String)],
+    format_settings: &YtdlpFormatSettings,
+    requested_height: Option<u64>,
+    keep_preferred_codec: bool,
+) -> Option<Candidate> {
+    value
+        .get("formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|format| format_has_video(format) && format_has_audio(format))
+        .filter(|format| {
+            format
+                .get("height")
+                .and_then(Value::as_u64)
+                .is_none_or(|height| height <= u64::from(format_settings.max_height))
+        })
+        .filter(|format| {
+            requested_height.is_none_or(|height| {
+                format.get("height").and_then(Value::as_u64) == Some(height)
+            })
+        })
+        .filter_map(|format| {
+            format_candidate(format, top_headers).map(|candidate| {
+                let codec = format
+                    .get("vcodec")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let prefers_codec = format_settings.video_codec.matches(codec);
+                let prefers_h264 = YtdlpVideoCodec::H264.matches(codec);
+                (prefers_codec, prefers_h264, candidate)
+            })
+        })
+        .filter(|(prefers_codec, _, _)| !keep_preferred_codec || *prefers_codec)
+        .max_by_key(|(prefers_codec, prefers_h264, candidate)| (*prefers_codec, *prefers_h264, candidate.score))
+        .map(|(_, _, candidate)| candidate)
+}
+
+fn select_aac_audio_format(value: &Value) -> Option<&Value> {
+    value
+        .get("formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|format| format_has_audio(format) && !format_has_video(format))
+        .filter(|format| is_aac_audio_format(format))
+        .filter(|format| {
+            format
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(is_http_url)
+        })
+        .max_by_key(|format| audio_format_score(format))
+}
+
+fn is_aac_audio_format(format: &Value) -> bool {
+    let acodec = format
+        .get("acodec")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ext = format
+        .get("ext")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let container = format
+        .get("container")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    acodec.starts_with("mp4a") || ext == "m4a" || container.starts_with("m4a")
+}
+
+fn audio_format_score(format: &Value) -> i64 {
+    format
+        .get("abr")
+        .and_then(Value::as_f64)
+        .map(|abr| (abr * 100.0) as i64)
+        .unwrap_or_default()
+}
+
+fn format_has_video(format: &Value) -> bool {
+    codec_name_is_present(
+        &format
+            .get("vcodec")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    )
+}
+
+fn format_has_audio(format: &Value) -> bool {
+    codec_name_is_present(
+        &format
+            .get("acodec")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    )
+}
+
+fn log_selected_format(label: &str, format: &Value) {
+    info!(
+        "yt-dlp: {label} format_id={} protocol={} ext={} container={} resolution={} vcodec={} acodec={} tbr={} abr={} audio_channels={} asr={} language={}",
+        format
+            .get("format_id")
+            .and_then(Value::as_str)
+            .unwrap_or("<top-level>"),
+        format
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>"),
+        format
+            .get("ext")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>"),
+        format
+            .get("container")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>"),
+        format
+            .get("resolution")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>"),
+        format
+            .get("vcodec")
+            .and_then(Value::as_str)
+            .unwrap_or("<none>"),
+        format
+            .get("acodec")
+            .and_then(Value::as_str)
+            .unwrap_or("<none>"),
+        format_number_for_log(format, "tbr"),
+        format_number_for_log(format, "abr"),
+        format_number_for_log(format, "audio_channels"),
+        format_number_for_log(format, "asr"),
+        format
+            .get("language")
+            .and_then(Value::as_str)
+            .unwrap_or("<unknown>"),
+    );
+}
+
+fn format_number_for_log(format: &Value, field: &str) -> String {
+    format
+        .get(field)
+        .map(|value| match value {
+            Value::Number(value) => value.to_string(),
+            Value::String(value) => value.clone(),
+            _ => "<unknown>".to_string(),
+        })
+        .unwrap_or_else(|| "<unknown>".to_string())
+}
+
+pub(crate) async fn try_resolve(app: &AppHandle, raw_url: &str) -> Result<Option<ResolvedMedia>, String> {
+    match resolve(app, raw_url).await {
+        Ok(resolved) => Ok(resolved),
+        Err(error) => {
+            warn!("yt-dlp: resolve failed for {}: {}", redact_url(raw_url), redact_error_for_log(&error));
+            Err(format_failure_message(&error))
+        }
+    }
+}
+
+fn run_ytdlp_command(
+    ytdl_path: &str,
+    proxy_url: Option<&str>,
+    cookies_from_browser: Option<&str>,
+    format_selector: &str,
+    raw_url: &str,
+) -> Result<std::process::Output, String> {
+    let mut command = Command::new(ytdl_path);
+    hide_windows_console(&mut command);
+    let args = extraction_args(proxy_url, cookies_from_browser, Some(format_selector), raw_url);
+    let log_args: Vec<_> = args.iter().map(|arg| {
+        if arg.contains("://") { redact_url(arg) } else { arg.clone() }
+    }).collect();
+    command.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    info!(
+        "yt-dlp: run {}",
+        format_command_for_log(ytdl_path, &log_args)
+    );
+
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("yt-dlp failed to start: {error}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "yt-dlp stdout pipe is unavailable".to_string())?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "yt-dlp stderr pipe is unavailable".to_string())?;
+    let stdout_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        stderr.read_to_end(&mut bytes).map(|_| bytes)
+    });
+    let started_at = Instant::now();
+    let deadline = Instant::now() + YTDLP_TIMEOUT;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("yt-dlp wait failed: {error}"))?
+        {
+            let elapsed = started_at.elapsed();
+            info!("yt-dlp: finished in {:.3}s", elapsed.as_secs_f64());
+            let stdout = stdout_reader
+                .join()
+                .map_err(|_| "yt-dlp stdout reader panicked".to_string())?
+                .map_err(|error| format!("yt-dlp stdout read failed: {error}"))?;
+            let stderr = stderr_reader
+                .join()
+                .map_err(|_| "yt-dlp stderr reader panicked".to_string())?
+                .map_err(|error| format!("yt-dlp stderr read failed: {error}"))?;
+            let output = std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+            info!(
+                "yt-dlp: exit status={} stdout={}B stderr={}B",
+                output.status,
+                output.stdout.len(),
+                output.stderr.len()
+            );
+            return Ok(output);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            warn!(
+                "yt-dlp: timed out after {:.3}s",
+                started_at.elapsed().as_secs_f64()
+            );
+            return Err(format!("yt-dlp timed out after {}s", YTDLP_TIMEOUT.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn hide_windows_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn hide_windows_console(_: &mut Command) {}
+
+fn format_command_for_log(program: &str, args: &[String]) -> String {
+    std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .map(shell_quote)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(value: &str) -> String {
+    if value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '='))
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn select_candidates(value: &Value) -> Vec<Candidate> {
+    let top_headers = parse_headers(value.get("http_headers"));
+
+    let requested_formats = select_requested_formats(value, &top_headers);
+    if !requested_formats.is_empty() {
+        return requested_formats;
+    }
+
+    if let Some(url) = value
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| is_http_url(url))
+    {
+        return vec![Candidate {
+            url: url.to_string(),
+            headers: top_headers,
+            available_at: value.get("available_at").and_then(Value::as_i64),
+            format_id: None,
+            protocol: value
+                .get("protocol")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            resolution: value
+                .get("resolution")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            score: i64::MAX,
+        }];
+    }
+
+    select_best_video_candidate(value, &top_headers)
+        .or_else(|| select_best_combined_candidate(value, &top_headers))
+        .into_iter()
+        .collect()
+}
+
+fn select_requested_formats(value: &Value, top_headers: &[(String, String)]) -> Vec<Candidate> {
+    value
+        .get("requested_formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|format| format_candidate(format, top_headers))
+        .collect()
+}
+
+fn select_best_video_candidate(value: &Value, top_headers: &[(String, String)]) -> Option<Candidate> {
+    value
+        .get("formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|format| format_candidate(format, &top_headers))
+        .filter(|candidate| candidate.score >= 10_000_000)
+        .max_by_key(|candidate| candidate.score)
+}
+
+fn select_best_combined_candidate(value: &Value, top_headers: &[(String, String)]) -> Option<Candidate> {
+    value
+        .get("formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|format| format_candidate(format, &top_headers))
+        .filter(|candidate| candidate.score >= 3_000_000 && candidate.score < 10_000_000)
+        .max_by_key(|candidate| candidate.score)
+}
+
+fn log_selected_candidate(label: &str, candidate: &Candidate) {
+    info!(
+        "yt-dlp: {label} format_id={} protocol={} resolution={} score={}",
+        candidate.format_id.as_deref().unwrap_or("<top-level>"),
+        candidate.protocol.as_deref().unwrap_or("<unknown>"),
+        candidate.resolution.as_deref().unwrap_or("<unknown>"),
+        candidate.score
+    );
+}
+
+fn is_live_media(value: &Value) -> bool {
+    if let Some(is_live) = value.get("is_live").and_then(Value::as_bool) {
+        return is_live;
+    }
+    match value.get("live_status").and_then(Value::as_str) {
+        Some("is_live") => true,
+        // HLS is also used for recordings. Missing/unknown metadata is not evidence of live playback.
+        Some("not_live" | "was_live" | "post_live" | "is_upcoming") | None => false,
+        Some(_) => false,
+    }
+}
+
+fn extract_media_title(value: &Value) -> Option<String> {
+    value
+        .get("title")
+        .or_else(|| value.get("fulltitle"))
+        .and_then(Value::as_str)
+        .map(|title| title.trim())
+        .filter(|title| !title.is_empty())
+        .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn format_candidate(format: &Value, top_headers: &[(String, String)]) -> Option<Candidate> {
+    let url = format.get("url").and_then(Value::as_str)?;
+    if !is_http_url(url) {
+        return None;
+    }
+    if !is_playable_format(format) {
+        return None;
+    }
+
+    let headers = merge_headers(top_headers, &parse_headers(format.get("http_headers")));
+    Some(Candidate {
+        url: url.to_string(),
+        headers,
+        available_at: format.get("available_at").and_then(Value::as_i64),
+        format_id: format
+            .get("format_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        protocol: format
+            .get("protocol")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        resolution: format
+            .get("resolution")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        score: score_format(format, url),
+    })
+}
+
+fn is_playable_format(format: &Value) -> bool {
+    let protocol = format
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ext = format
+        .get("ext")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let vcodec = format
+        .get("vcodec")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let acodec = format
+        .get("acodec")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    if matches!(ext.as_str(), "mhtml" | "jpg" | "webp" | "png") {
+        return false;
+    }
+    if matches!(protocol.as_str(), "mhtml" | "images") {
+        return false;
+    }
+    codec_name_is_present(&vcodec) || codec_name_is_present(&acodec)
+}
+
+fn score_format(format: &Value, url: &str) -> i64 {
+    let protocol = format
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let ext = format
+        .get("ext")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let vcodec = format
+        .get("vcodec")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let acodec = format
+        .get("acodec")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let height = format.get("height").and_then(Value::as_i64).unwrap_or(0);
+    let tbr = format
+        .get("tbr")
+        .and_then(Value::as_f64)
+        .map(|value| value as i64)
+        .unwrap_or(0);
+
+    let has_video = codec_name_is_present(&vcodec);
+    let has_audio = codec_name_is_present(&acodec);
+    let is_hls = protocol.contains("m3u8") || url.to_ascii_lowercase().contains(".m3u8");
+    let is_direct_https = protocol == "https";
+    let mut score = 0;
+    if has_video && !has_audio {
+        score += 10_000_000;
+    } else if has_video && has_audio {
+        score += 3_000_000;
+    } else if has_audio && !has_video {
+        score += 100_000;
+    }
+
+    if height > 0 && height <= 1080 {
+        score += height * 10_000;
+    } else if height > 1080 {
+        score -= 1_000_000 + height * 1_000;
+    }
+    if is_direct_https {
+        score += 50_000;
+    } else if is_hls {
+        score += 25_000;
+    }
+    if matches!(ext.as_str(), "mp4" | "m4a" | "webm") {
+        score += 20_000;
+    }
+    score + height * 100 + tbr
+}
+
+fn codec_name_is_present(value: &str) -> bool {
+    !value.is_empty() && value != "none"
+}
+
+fn parse_headers(value: Option<&Value>) -> Vec<(String, String)> {
+    value
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|headers| headers.iter())
+        .filter_map(|(name, value)| {
+            value
+                .as_str()
+                .map(|value| (name.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+fn merge_headers(
+    base: &[(String, String)],
+    override_headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut merged = base.to_vec();
+    for (name, value) in override_headers {
+        if let Some((_, existing_value)) = merged
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name.eq_ignore_ascii_case(name))
+        {
+            *existing_value = value.clone();
+        } else {
+            merged.push((name.clone(), value.clone()));
+        }
+    }
+    merged
+}
+
+fn is_http_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .map(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
+fn cache_cast_resolution(raw_url: &str, context: &CastResolutionContext, streams: ResolvedCastStreams) {
+    let Ok(mut cache) = YTDLP_CAST_RESOLUTION_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    else {
+        return;
+    };
+    cache.insert(
+        CastResolutionCacheKey { raw_url: raw_url.to_string(), context: context.clone() },
+        CachedCastResolution {
+            resolved_at: Instant::now(),
+            streams,
+        },
+    );
+    cache.retain(|_, result| result.resolved_at.elapsed() <= YTDLP_RESOLUTION_CACHE_TTL);
+}
+
+fn cached_cast_resolution(raw_url: &str, context: &CastResolutionContext) -> Option<ResolvedCastStreams> {
+    let mut cache = YTDLP_CAST_RESOLUTION_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()?;
+    let key = CastResolutionCacheKey { raw_url: raw_url.to_string(), context: context.clone() };
+    let result = cache.get(&key)?;
+    if result.resolved_at.elapsed() > YTDLP_RESOLUTION_CACHE_TTL {
+        cache.remove(&key);
+        return None;
+    }
+    Some(result.streams.clone())
+}
+
+fn is_likely_direct_stream_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw) else {
+        return false;
+    };
+    let path = url.path().to_ascii_lowercase();
+    DIRECT_STREAM_EXTENSIONS
+        .iter()
+        .any(|extension| path.ends_with(&format!(".{extension}")))
+}
+
+fn is_cookie_permission_error(stderr: &[u8]) -> bool {
+    error::is_cookie_read_error(&String::from_utf8_lossy(stderr))
+}
+
+pub(crate) fn redact_error_for_log(detail: &str) -> String {
+    detail.split_inclusive(char::is_whitespace).map(|word| {
+        let Some(separator) = word.find("://") else { return word.to_string() };
+        let start = word[..separator].char_indices().rev().find(|(_, value)| {
+            !value.is_ascii_alphanumeric() && !matches!(value, '+' | '-' | '.')
+        }).map_or(0, |(index, value)| index + value.len_utf8());
+        let value = word[start..].trim_end();
+        format!("{}{}{}", &word[..start], redact_url(value), &word[start + value.len()..])
+    }).collect()
+}
+
+fn redact_url(raw: &str) -> String {
+    let Ok(mut url) = Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("<user>");
+        let _ = url.set_password(Some("<redacted>"));
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        cache_cast_resolution, cached_cast_resolution, format_candidate, select_candidates,
+        select_cast_streams, redact_error_for_log, configured_binary, extraction_args, is_live_media,
+        run_with_cookie_retry, CastResolutionContext, ResolvedCastStreams, YtdlpFormatSettings,
+        YtdlpSettings, YtdlpVideoCodec,
+    };
+    use futures_util::FutureExt;
+    use serde_json::json;
+
+    fn cache_context(format: YtdlpFormatSettings) -> CastResolutionContext {
+        CastResolutionContext::new(&YtdlpSettings::new(Some("yt-dlp".to_string()), None, format), None)
+    }
+
+    fn process_output(success: bool, stderr: &str) -> std::process::Output {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(if success { 0 } else { 1 << 8 })
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(if success { 0 } else { 1 })
+        };
+        std::process::Output { status, stdout: b"{}".to_vec(), stderr: stderr.as_bytes().to_vec() }
+    }
+
+    #[test]
+    fn missing_binary_produces_a_setting_diagnosis_instead_of_an_unattempted_resolution() {
+        let settings = YtdlpSettings::new(None, None, YtdlpFormatSettings::default());
+        let error = configured_binary(&settings).unwrap_err();
+        assert!(super::format_failure_message(&error).contains("Video Download Tool (yt-dlp)"));
+    }
+
+    #[test]
+    fn cookie_retry_preserves_the_first_failure_even_when_the_retry_cannot_complete() {
+        let cookie_error = "ERROR: Could not read cookies: Permission denied";
+        for retry in [
+            Ok(process_output(false, "ERROR: [youtube] Sign in to confirm you're not a bot")),
+            Err("yt-dlp timed out after 60s".to_string()),
+            Err("yt-dlp failed to start: executable disappeared".to_string()),
+        ] {
+            let mut outcomes = std::collections::VecDeque::from([Ok(process_output(false, cookie_error)), retry]);
+            let mut browsers = Vec::new();
+            let error = run_with_cookie_retry(Some("firefox".to_string()), |browser| {
+                browsers.push(browser);
+                std::future::ready(outcomes.pop_front().expect("two extraction attempts"))
+            }).now_or_never().unwrap().unwrap_err();
+            assert!(error.contains(cookie_error));
+            assert!(error.contains("Sign in") || error.contains("timed out") || error.contains("failed to start"));
+            assert!(super::format_failure_message(&error).starts_with("Browser cookies could not be read."));
+            assert_eq!(browsers, [Some("firefox".to_string()), None]);
+        }
+    }
+
+    #[test]
+    fn successful_anonymous_retry_returns_media_but_authentication_failures_do_not_retry() {
+        let mut outcomes = std::collections::VecDeque::from([
+            Ok(process_output(false, "ERROR: Could not read cookies: Permission denied")),
+            Ok(process_output(true, "")),
+        ]);
+        let mut browsers = Vec::new();
+        let output = run_with_cookie_retry(Some("firefox".to_string()), |browser| {
+            browsers.push(browser);
+            std::future::ready(outcomes.pop_front().unwrap())
+        }).now_or_never().unwrap().unwrap();
+        assert!(output.status.success());
+        assert_eq!(browsers, [Some("firefox".to_string()), None]);
+
+        let mut calls = 0;
+        let error = run_with_cookie_retry(Some("firefox".to_string()), |_| {
+            calls += 1;
+            std::future::ready(Ok(process_output(false, "ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser")))
+        }).now_or_never().unwrap().unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(error.contains("Sign in"));
+    }
+
+    #[test]
+    fn extraction_arguments_isolate_configuration_and_only_request_metadata() {
+        let url = "https://example.invalid/stream?token=private";
+        for format in [Some("best"), None] {
+            let args = extraction_args(None, None, format, url);
+            assert!(args.iter().any(|arg| arg == "--ignore-config"));
+            assert!(args.iter().any(|arg| arg == "--simulate"));
+            assert!(args.iter().any(|arg| arg == "--dump-single-json"));
+            assert!(!args.iter().any(|arg| arg == "--cookies-from-browser" || arg == "--proxy"));
+            assert_eq!(&args[args.len() - 2..], ["--", url]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn both_extractor_processes_pass_isolation_flags_and_return_one_json_document() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!("nira-ytdlp-argv-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let executable = directory.join("mock-ytdlp");
+        std::fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nprintf '%s\\n' '{\"id\":\"offline\",\"url\":\"https://example.invalid/media\"}'\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let url = "https://example.invalid/watch?token=test";
+        for format in [Some("best"), None] {
+            let output = match format {
+                Some(format) => super::run_ytdlp_command(executable.to_str().unwrap(), None, None, format, url),
+                None => super::run_ytdlp_playlist_command(executable.to_str().unwrap(), None, None, url),
+            }.unwrap();
+            assert!(output.status.success());
+            let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(value["id"], "offline");
+            let args = std::fs::read_to_string(directory.join("mock-ytdlp.args")).unwrap();
+            let args: Vec<_> = args.lines().collect();
+            assert!(args.contains(&"--ignore-config"));
+            assert!(args.contains(&"--simulate"));
+            assert_eq!(&args[args.len() - 2..], ["--", url]);
+        }
+    }
+
+    #[test]
+    fn live_metadata_distinguishes_hls_recordings_from_active_broadcasts() {
+        for status in ["not_live", "was_live", "post_live", "is_upcoming", "unknown"] {
+            assert!(!is_live_media(&json!({ "live_status": status, "protocol": "m3u8_native", "url": "https://example.invalid/video.m3u8" })), "{status}");
+        }
+        assert!(!is_live_media(&json!({ "protocol": "m3u8_native", "url": "https://example.invalid/video.m3u8" })));
+        assert!(is_live_media(&json!({ "is_live": true, "protocol": "https" })));
+        assert!(is_live_media(&json!({ "live_status": "is_live", "protocol": "https" })));
+        assert!(!is_live_media(&json!({ "is_live": false, "live_status": "is_live" })));
+    }
+
+    #[test]
+    fn detailed_error_logs_redact_embedded_urls() {
+        let detail = "ERROR: cannot fetch https://user:password@example.invalid/watch?token=private#secret\nSee https://example.invalid/help?tracking=secret for details; 详情：https://example.invalid/help?token=private\nAlso https://:empty-user-password@example.invalid/watch?token=private";
+        let redacted = redact_error_for_log(detail);
+        assert!(!redacted.contains("password"));
+        assert!(!redacted.contains("token=private"));
+        assert!(!redacted.contains("tracking=secret"));
+        assert!(!redacted.contains("#secret"));
+        assert!(redacted.contains("example.invalid/watch"));
+        assert!(redacted.contains("\nSee "));
+    }
+
+    #[test]
+    fn cast_prefers_combined_stream_at_requested_height() {
+        let value = json!({
+            "requested_formats": [
+                { "format_id": "137", "url": "https://example.com/video", "vcodec": "avc1", "acodec": "none", "height": 1080 },
+                { "format_id": "251", "url": "https://example.com/opus", "vcodec": "none", "acodec": "opus" }
+            ],
+            "formats": [
+                { "format_id": "137", "url": "https://example.com/video", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080, "tbr": 3000 },
+                { "format_id": "251", "url": "https://example.com/opus", "protocol": "https", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160 },
+                { "format_id": "22", "url": "https://example.com/combined", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2", "height": 1080, "tbr": 1800 }
+            ]
+        });
+
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::Single { url, .. }
+                if url == "https://example.com/combined"
+        ));
+    }
+
+    #[test]
+    fn cast_prefers_h264_among_combined_streams_at_requested_height() {
+        let value = json!({
+            "requested_formats": [
+                { "format_id": "137", "url": "https://example.com/video", "vcodec": "avc1.640028", "acodec": "none", "height": 1080 },
+                { "format_id": "140", "url": "https://example.com/audio", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ],
+            "formats": [
+                { "format_id": "av1", "url": "https://example.com/av1", "protocol": "https", "ext": "mp4", "vcodec": "av01.0.08M.08", "acodec": "mp4a.40.2", "height": 1080, "tbr": 5000 },
+                { "format_id": "h264", "url": "https://example.com/h264", "protocol": "https", "ext": "mp4", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "height": 1080, "tbr": 1800 }
+            ]
+        });
+
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::Single { url, .. }
+                if url == "https://example.com/h264"
+        ));
+    }
+
+    #[test]
+    fn cast_prefers_the_configured_codec_for_combined_streams() {
+        let value = json!({
+            "formats": [
+                { "url": "https://example.com/h264", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "height": 1080, "tbr": 5000 },
+                { "url": "https://example.com/h265", "vcodec": "hvc1.1.6.L120", "acodec": "mp4a.40.2", "height": 1080, "tbr": 2000 }
+            ]
+        });
+        let settings = YtdlpFormatSettings {
+            video_codec: YtdlpVideoCodec::H265,
+            ..YtdlpFormatSettings::default()
+        };
+
+        let streams = select_cast_streams(&value, &settings).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::Single { url, .. }
+                if url == "https://example.com/h265"
+        ));
+    }
+
+    #[test]
+    fn cast_keeps_the_preferred_codec_when_only_separate_streams_are_available() {
+        let value = json!({
+            "requested_formats": [
+                { "url": "https://example.com/av1", "vcodec": "av01.0.08M.08", "acodec": "none", "height": 1080 },
+                { "url": "https://example.com/audio", "vcodec": "none", "acodec": "mp4a.40.2" }
+            ],
+            "formats": [
+                { "url": "https://example.com/h264", "vcodec": "avc1.640028", "acodec": "mp4a.40.2", "height": 1080 }
+            ]
+        });
+        let settings = YtdlpFormatSettings {
+            video_codec: YtdlpVideoCodec::Av1,
+            ..YtdlpFormatSettings::default()
+        };
+
+        let streams = select_cast_streams(&value, &settings).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::VideoAudio { video_url, .. }
+                if video_url == "https://example.com/av1"
+        ));
+    }
+
+    #[test]
+    fn cast_remuxes_instead_of_lowering_the_requested_resolution() {
+        let value = json!({
+            "requested_formats": [
+                { "format_id": "137", "url": "https://example.com/video", "vcodec": "avc1", "acodec": "none", "height": 1080 },
+                { "format_id": "251", "url": "https://example.com/opus", "vcodec": "none", "acodec": "opus" }
+            ],
+            "formats": [
+                { "format_id": "137", "url": "https://example.com/video", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080, "tbr": 3000 },
+                { "format_id": "251", "url": "https://example.com/opus", "protocol": "https", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160 },
+                { "format_id": "22", "url": "https://example.com/combined", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2", "height": 720, "tbr": 1800 }
+            ]
+        });
+
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::VideoAudio { video_url, audio_url, .. }
+                if video_url == "https://example.com/video" && audio_url == "https://example.com/opus"
+        ));
+    }
+
+    #[test]
+    fn cast_remux_fallback_prefers_aac_audio() {
+        let value = json!({
+            "requested_formats": [
+                { "format_id": "137", "url": "https://example.com/video", "vcodec": "avc1", "acodec": "none", "height": 1080, "available_at": 1_789_000_005 },
+                { "format_id": "251", "url": "https://example.com/opus", "vcodec": "none", "acodec": "opus" }
+            ],
+            "formats": [
+                { "format_id": "137", "url": "https://example.com/video", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080 },
+                { "format_id": "251", "url": "https://example.com/opus", "protocol": "https", "ext": "webm", "vcodec": "none", "acodec": "opus", "abr": 160 },
+                { "format_id": "140", "url": "https://example.com/aac", "protocol": "https", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 128, "available_at": 1_789_000_010 }
+            ]
+        });
+
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings::default()).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::VideoAudio {
+                video_url,
+                audio_url,
+                video_available_at,
+                audio_available_at,
+                ..
+            } if video_url == "https://example.com/video"
+                && audio_url == "https://example.com/aac"
+                && video_available_at == Some(1_789_000_005)
+                && audio_available_at == Some(1_789_000_010)
+        ));
+    }
+
+    #[test]
+    fn cast_accepts_top_level_hls_stream() {
+        let value = json!({
+            "url": "https://cdn.example.com/live/main.m3u8",
+            "protocol": "m3u8_native",
+            "http_headers": { "User-Agent": "test-agent" }
+        });
+
+        let streams = select_cast_streams(&value, &YtdlpFormatSettings {
+            max_height: 2160,
+            ..YtdlpFormatSettings::default()
+        }).expect("cast streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::Single { url, headers }
+                if url == "https://cdn.example.com/live/main.m3u8"
+                    && headers.iter().any(|(name, value)| name == "User-Agent" && value == "test-agent")
+        ));
+    }
+
+    #[test]
+    fn cache_keeps_only_the_structured_cast_descriptor() {
+        let raw_url = "https://example.com/watch/cache-test";
+        cache_cast_resolution(
+            raw_url,
+            &cache_context(YtdlpFormatSettings::default()),
+            ResolvedCastStreams::Single {
+                url: "https://cdn.example.com/stream".to_string(),
+                headers: vec![("User-Agent".to_string(), "test".to_string())],
+            },
+        );
+
+        let streams = cached_cast_resolution(raw_url, &cache_context(YtdlpFormatSettings::default())).expect("cached streams");
+        assert!(matches!(
+            streams,
+            ResolvedCastStreams::Single { url, headers, .. }
+                if url == "https://cdn.example.com/stream" && headers.len() == 1
+        ));
+    }
+
+    #[test]
+    fn cast_cache_does_not_reuse_streams_for_different_format_preferences() {
+        let raw_url = "https://example.com/watch/format-cache-test";
+        let settings = YtdlpFormatSettings::default();
+        cache_cast_resolution(
+            raw_url,
+            &cache_context(settings.clone()),
+            ResolvedCastStreams::Single {
+                url: "https://example.com/h264".to_string(),
+                headers: Vec::new(),
+            },
+        );
+
+        let changed_codec = YtdlpFormatSettings {
+            video_codec: YtdlpVideoCodec::Av1,
+            ..settings.clone()
+        };
+        let changed_resolution = YtdlpFormatSettings {
+            max_height: 720,
+            ..settings.clone()
+        };
+        assert!(cached_cast_resolution(raw_url, &cache_context(changed_codec)).is_none());
+        assert!(cached_cast_resolution(raw_url, &cache_context(changed_resolution)).is_none());
+        assert!(cached_cast_resolution(raw_url, &cache_context(settings)).is_some());
+    }
+
+    #[test]
+    fn cast_cache_keys_include_binary_browser_and_proxy_even_for_late_old_results() {
+        let raw_url = "https://example.invalid/watch/context-cache-test";
+        let original = CastResolutionContext::new(&YtdlpSettings::new(
+            Some("yt-dlp-original".to_string()), Some("firefox".to_string()), YtdlpFormatSettings::default(),
+        ), Some("http://proxy-a.invalid:8080".to_string()));
+        let descriptor = |url: &str| ResolvedCastStreams::Single { url: url.to_string(), headers: Vec::new() };
+        cache_cast_resolution(raw_url, &original, descriptor("https://media.invalid/original"));
+        let changed_binary = CastResolutionContext { binary_path: Some("yt-dlp-updated".to_string()), ..original.clone() };
+        let removed_binary = CastResolutionContext { binary_path: None, ..original.clone() };
+        let changed_browser = CastResolutionContext { browser: Some("chrome".to_string()), ..original.clone() };
+        let disabled_browser = CastResolutionContext { browser: None, ..original.clone() };
+        let changed_proxy = CastResolutionContext { proxy_url: Some("http://proxy-b.invalid:8080".to_string()), ..original.clone() };
+        for context in [changed_binary, removed_binary, changed_browser, disabled_browser, changed_proxy.clone()] {
+            assert!(cached_cast_resolution(raw_url, &context).is_none());
+        }
+        cache_cast_resolution(raw_url, &changed_proxy, descriptor("https://media.invalid/new-proxy"));
+        // An extraction that started with the previous settings can finish after the change.
+        cache_cast_resolution(raw_url, &original, descriptor("https://media.invalid/late-original"));
+        assert!(matches!(
+            cached_cast_resolution(raw_url, &changed_proxy),
+            Some(ResolvedCastStreams::Single { url, .. }) if url == "https://media.invalid/new-proxy"
+        ));
+    }
+
+    #[test]
+    fn format_candidate_preserves_ytdlp_source_availability_time() {
+        let format = json!({
+            "format_id": "137",
+            "url": "https://example.com/video",
+            "protocol": "https",
+            "ext": "mp4",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "height": 1080,
+            "available_at": 1_789_000_005,
+        });
+        let candidate = format_candidate(&format, &[]).expect("playable candidate");
+        assert_eq!(candidate.available_at, Some(1_789_000_005));
+    }
+
+    #[test]
+    fn requested_formats_remain_separate_resolved_streams() {
+        let value = json!({
+            "requested_formats": [
+                { "format_id": "137", "url": "https://example.com/video", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080 },
+                { "format_id": "251", "url": "https://example.com/audio", "protocol": "https", "ext": "webm", "vcodec": "none", "acodec": "opus" }
+            ]
+        });
+
+        let streams = select_candidates(&value);
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].url, "https://example.com/video");
+        assert_eq!(streams[1].url, "https://example.com/audio");
+    }
+}

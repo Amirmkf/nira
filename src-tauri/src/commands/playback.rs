@@ -1,0 +1,2058 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tauri::Emitter;
+
+use crate::core::playback_service::{PlaybackOutputTarget, PlaybackService};
+use crate::protocol::{
+    CastSnapshotDto, ContinuePlaylistSourceOperationDto, PlaylistSourceClientActionDto,
+    PlaylistSourceContinuationResultDto, PreparePlaylistSourceOperationDto,
+    PreparePlaylistSourceOperationResultDto,
+};
+
+use crate::{
+    json_value_to_string, mpv_set_option_string_checked, with_mpv, AppState,
+    OpenFileState,
+};
+
+fn with_mpv_state<R>(
+    state: &AppState,
+    f: impl FnOnce(&crate::mpv::MpvHandle) -> Result<R, String>,
+) -> Result<R, String> {
+    let mpv_guard = state.mpv_player.lock().map_err(|e| e.to_string())?;
+    f(&mpv_guard)
+}
+
+#[tauri::command]
+pub(crate) async fn execute_playback_command(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    envelope: crate::protocol::CommandEnvelopeDto,
+) -> Result<crate::protocol::CommandResultDto, crate::protocol::CoreErrorDto> {
+    let result = state.playback_service.execute(&app, &state, envelope).await;
+    if result.is_ok() {
+        emit_playback_snapshot(&app, &state.playback_state.current());
+        crate::commands::casting::emit_cast_snapshot(
+            &app,
+            &state.casting_service.current_snapshot(),
+        );
+    }
+    result
+}
+
+#[tauri::command]
+pub(crate) fn get_playback_snapshot(
+    state: tauri::State<'_, AppState>,
+) -> crate::protocol::PlaybackSnapshotDto {
+    state.playback_state.current()
+}
+
+#[tauri::command]
+pub(crate) async fn load_external_playback_track(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    playback_key: String,
+    kind: String,
+    path: String,
+    select: bool,
+    title: String,
+) -> Result<bool, String> {
+    let kind = match kind.as_str() {
+        "audio" => crate::store::track_preferences::TrackKind::Audio,
+        "sub" => crate::store::track_preferences::TrackKind::Subtitle,
+        _ => return Err("unsupported external track type".into()),
+    };
+    crate::core::track_selection::load_external_track(&app, &state, &playback_key, kind, &path, select, &title).await
+}
+
+pub(crate) fn emit_playback_snapshot(
+    app: &tauri::AppHandle,
+    snapshot: &crate::protocol::PlaybackSnapshotDto,
+) {
+    if let Err(error) = app.emit("playback-snapshot", snapshot) {
+        log::warn!("failed to emit playback snapshot: {error}");
+    }
+}
+
+const MAX_REMOTE_PLAYLIST_BYTES: usize = 10 * 1024 * 1024;
+
+fn has_control_or_newline(value: &str) -> bool {
+    value.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
+}
+
+fn validate_mpv_ipc_option(name: &str, value: &str) -> Result<(), String> {
+    if has_control_or_newline(name) || has_control_or_newline(value) {
+        return Err("MPV option contains invalid control characters".to_string());
+    }
+    match name {
+        "sub-font" => Ok(()),
+        "sub-color" => Ok(()),
+        "sub-font-size"
+        | "sub-pos"
+        | "secondary-sub-pos"
+        | "contrast"
+        | "saturation"
+        | "gamma"
+        | "hue"
+        | "audio-delay"
+        | "sub-delay"
+        | "secondary-sub-delay" => {
+            let parsed: f64 = value
+                .trim()
+                .parse()
+                .map_err(|_| format!("MPV option {name} requires a numeric value"))?;
+            if !parsed.is_finite() {
+                return Err(format!("MPV option {name} must be finite"));
+            }
+            Ok(())
+        }
+        "sid" | "secondary-sid" => {
+            let trimmed = value.trim();
+            if matches!(trimmed, "no" | "auto") || trimmed.parse::<i64>().is_ok() {
+                Ok(())
+            } else {
+                Err(format!("Invalid subtitle track selector for {name}"))
+            }
+        }
+        "image-display-duration" => {
+            let trimmed = value.trim();
+            if trimmed == "inf" {
+                return Ok(());
+            }
+            let parsed: f64 = trimmed
+                .parse()
+                .map_err(|_| "image-display-duration must be numeric or 'inf'".to_string())?;
+            if !parsed.is_finite() || parsed < 0.0 {
+                return Err("image-display-duration must be a non-negative finite number".to_string());
+            }
+            Ok(())
+        }
+        _ => Err(format!("Disallowed MPV option: {name}")),
+    }
+}
+
+fn is_safe_nira_audio_filter(filter: &str) -> bool {
+    const PREFIX: &str = "@nira_audio_effects:lavfi=[";
+    if !filter.starts_with(PREFIX) || !filter.ends_with(']') {
+        return false;
+    }
+    let inner = &filter[PREFIX.len()..filter.len() - 1];
+    !inner.is_empty()
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b',' | b'.' | b'-' | b'_'))
+}
+
+fn validate_mpv_ipc_command(args: &[&str]) -> Result<(), String> {
+    if args.is_empty() || args.iter().any(|arg| has_control_or_newline(arg)) {
+        return Err("MPV command contains invalid arguments".to_string());
+    }
+    match args[0] {
+        "set" => {
+            if args.len() != 3 {
+                return Err("MPV 'set' command requires 2 arguments".to_string());
+            }
+            match args[1] {
+                "loop-file" | "video-zoom" | "video-aspect-override" => Ok(()),
+                other => Err(format!("Disallowed MPV 'set' property: {other}")),
+            }
+        }
+        "af" => {
+            if args.len() != 3 {
+                return Err("MPV 'af' command requires 2 arguments".to_string());
+            }
+            match (args[1], args[2]) {
+                ("remove", "@nira_audio_effects") => Ok(()),
+                ("add", filter) if is_safe_nira_audio_filter(filter) => Ok(()),
+                _ => Err("Disallowed MPV audio filter command".to_string()),
+            }
+        }
+        "audio-add" => {
+            if args.len() == 3 && !args[1].trim().is_empty() && args[2] == "select" {
+                Ok(())
+            } else {
+                Err("Disallowed MPV 'audio-add' arguments".to_string())
+            }
+        }
+        "sub-add" => {
+            if (args.len() == 3 || args.len() == 4)
+                && !args[1].trim().is_empty()
+                && matches!(args[2], "select" | "auto")
+            {
+                Ok(())
+            } else {
+                Err("Disallowed MPV 'sub-add' arguments".to_string())
+            }
+        }
+        other => Err(format!("Disallowed MPV command: {other}")),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn mpv_run_command(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    args: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    let args_owned: Vec<String> = args
+        .iter()
+        .cloned()
+        .map(json_value_to_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    let args_str: Vec<&str> = args_owned.iter().map(|s| s.as_str()).collect();
+    validate_mpv_ipc_command(&args_str)?;
+    crate::core::track_selection::run_legacy_command(&app, &state, &args_str).await
+}
+
+#[tauri::command]
+pub(crate) fn mpv_set_option_string(
+    state: tauri::State<'_, AppState>,
+    name: String,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let value_str = json_value_to_string(value)?;
+    validate_mpv_ipc_option(&name, &value_str)?;
+    if name == "sid" {
+        if let Some(key) = state.playback_state.current().playback_key {
+            state.track_selection.cancel_restore(&key, crate::store::track_preferences::TrackKind::Subtitle);
+        }
+    }
+    with_mpv(&state, |mpv_guard| {
+        mpv_set_option_string_checked(mpv_guard, &name, &value_str)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoadPlaybackSourcePayload {
+    key_or_url: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(skip)]
+    resolution_error: Option<String>,
+    #[serde(skip)]
+    playback_playlist_id: Option<String>,
+    #[serde(default)]
+    preferred_title: Option<String>,
+    #[serde(default = "default_auto_play")]
+    auto_play: bool,
+    #[serde(default)]
+    resume_position: Option<f64>,
+}
+
+impl LoadPlaybackSourcePayload {
+    pub(crate) fn new(key_or_url: String, preferred_title: Option<String>) -> Self {
+        Self {
+            key_or_url,
+            request_id: None,
+            resolution_error: None,
+            playback_playlist_id: None,
+            preferred_title,
+            auto_play: true,
+            resume_position: None,
+        }
+    }
+
+    fn with_request_id(mut self, request_id: String) -> Self {
+        self.request_id = Some(request_id);
+        self
+    }
+
+    fn with_resolution_error(mut self, resolution_error: Option<String>) -> Self {
+        self.resolution_error = resolution_error;
+        self
+    }
+
+    fn with_playlist_id(mut self, playlist_id: Option<String>) -> Self {
+        self.playback_playlist_id = playlist_id;
+        self
+    }
+
+    pub(crate) fn new_cast_navigation(
+        key_or_url: String,
+        preferred_title: Option<String>,
+    ) -> Self {
+        Self {
+            key_or_url,
+            request_id: None,
+            resolution_error: None,
+            playback_playlist_id: None,
+            preferred_title,
+            auto_play: false,
+            // Cast navigation starts both outputs at the same deterministic position. The
+            // receiver LOAD and paused local preparation must not independently resume history.
+            resume_position: Some(0.0),
+        }
+    }
+}
+
+fn default_auto_play() -> bool { true }
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoadPlaybackSourceResult {
+    playback_key: Option<String>,
+    title: Option<String>,
+    is_live_playback: bool,
+    superseded: bool,
+}
+
+impl LoadPlaybackSourceResult {
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackLoadPreparedPayload {
+    generation: u64,
+    playback_key: String,
+    resume_position: f64,
+    request_id: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackLoadStartedPayload {
+    generation: u64,
+    playback_key: String,
+    request_id: Option<String>,
+    revision: u64,
+}
+
+fn superseded_load_result() -> LoadPlaybackSourceResult {
+    LoadPlaybackSourceResult {
+        playback_key: None,
+        title: None,
+        is_live_playback: false,
+        superseded: true,
+    }
+}
+
+fn superseded_playlist_result() -> PlaylistSourceContinuationResultDto {
+    PlaylistSourceContinuationResultDto {
+        playlist_id: None,
+        playback_key: None,
+        title: None,
+        is_live_playback: false,
+        superseded: true,
+    }
+}
+
+fn superseded_playlist_preparation() -> PreparePlaylistSourceOperationResultDto {
+    PreparePlaylistSourceOperationResultDto::Completed {
+        result: superseded_playlist_result(),
+        playlist_entry_count: None,
+    }
+}
+
+pub(crate) fn publish_source_load_state(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    loading: bool,
+    loading_key: Option<String>,
+    error: Option<String>,
+) -> u64 {
+    let snapshot = state.playback_state.update(|snapshot| {
+        snapshot.source_loading = loading;
+        snapshot.source_loading_key = loading_key;
+        snapshot.source_load_error = error;
+    });
+    let revision = snapshot.revision;
+    if let Err(error) = app.emit("playback-snapshot", snapshot) {
+        log::warn!("failed to emit source load snapshot: {error}");
+    }
+    revision
+}
+
+/// Caller holds the generation guard. The revision also identifies snapshots which arrived first.
+pub(crate) fn publish_source_load_started(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    generation: u64,
+    playback_key: &str,
+    request_id: Option<&str>,
+) {
+    let revision = publish_source_load_state(app, state, true, Some(playback_key.to_string()), None);
+    let payload = PlaybackLoadStartedPayload {
+        generation,
+        playback_key: playback_key.to_string(),
+        request_id: request_id.map(str::to_string),
+        revision,
+    };
+    if let Err(error) = app.emit("playback-load-started", payload) {
+        log::warn!("failed to emit started playback load: {error}");
+    }
+}
+
+fn source_load_error_or_superseded(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    generation: u64,
+    source_key: &str,
+    error: String,
+    publish_preparation: bool,
+) -> Result<Option<PreparedSourceLoad>, String> {
+    state
+        .playback_load_coordinator
+        .execute_if_current(generation, || {
+            if publish_preparation {
+                publish_source_load_state(
+                    app,
+                    state,
+                    false,
+                    Some(source_key.to_string()),
+                    Some(error.clone()),
+                );
+            }
+            Err(error)
+        })
+        .unwrap_or(Ok(None))
+}
+
+const SKIP_INTRO_SECONDS_SETTING_LABEL: &str = "SKIP_INTRO_SECONDS";
+
+fn parse_skip_intro_seconds(value: Option<String>) -> f64 {
+    value
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn load_skip_intro_seconds(app: &tauri::AppHandle) -> f64 {
+    match crate::store::ui_state_store::load_setting_value(
+        app,
+        SKIP_INTRO_SECONDS_SETTING_LABEL,
+    ) {
+        Ok(value) => parse_skip_intro_seconds(value),
+        Err(error) => {
+            log::warn!("failed to load skip-intro setting: {error}");
+            0.0
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn load_playback_source(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    payload: LoadPlaybackSourcePayload,
+) -> Result<LoadPlaybackSourceResult, String> {
+    load_source(&app, &state, payload).await
+}
+
+/// Recognizes and prepares a playlist source without returning its entries to the client.
+/// Core completes direct playback itself and only returns an action when a client confirmation is
+/// required before persisting a prepared playlist.
+#[tauri::command]
+pub(crate) async fn prepare_playlist_source_operation(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    request: PreparePlaylistSourceOperationDto,
+) -> Result<PreparePlaylistSourceOperationResultDto, String> {
+    let client_id = request.client_id.trim();
+    if client_id.is_empty() {
+        return Err("playlist source clientId is required".to_string());
+    }
+    let sources = normalize_playlist_sources(request.sources);
+    if sources.is_empty() {
+        return Err("playlist source selection is empty".to_string());
+    }
+
+    let source_key = sources[0].clone();
+    let Some(generation) = admit_source_load_request(&app, &state, &source_key, Some(client_id.to_string())).await else {
+        return Ok(superseded_playlist_preparation());
+    };
+    let preferred_title = request.preferred_title.and_then(normalize_optional_title);
+    let Some(prepared) = state.playback_load_coordinator.run_until_current(generation,
+        prepare_playlist_source_operation_data(&app, &state, sources, preferred_title),
+    ).await else {
+        return Ok(superseded_playlist_preparation());
+    };
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return state.playback_load_coordinator.execute_if_current(generation, || {
+                publish_source_load_state(&app, &state, false, Some(source_key), Some(error.clone()));
+                Err(error)
+            }).unwrap_or_else(|| Ok(superseded_playlist_preparation()));
+        }
+    };
+    if state.playback_load_coordinator.current() != generation {
+        return Ok(superseded_playlist_preparation());
+    }
+    let PreparedPlaylistSourceOperation::ClientActionRequired {
+        prepared_playlist,
+        playback_key,
+        playback_title,
+        source_label,
+        is_live_playback,
+        playlist_entry_count,
+    } = prepared else {
+        let PreparedPlaylistSourceOperation::DirectPlayback {
+            playback_key,
+            playback_title,
+            is_live_playback,
+            playlist_entry_count,
+            resolution_error,
+        } = prepared else { unreachable!() };
+        let playback = load_source_for_generation(
+            &app,
+            &state,
+            LoadPlaybackSourcePayload::new(playback_key, playback_title)
+                .with_request_id(client_id.to_string())
+                .with_resolution_error(resolution_error),
+            generation,
+        )
+        .await?;
+        return Ok(PreparePlaylistSourceOperationResultDto::Completed {
+            result: PlaylistSourceContinuationResultDto {
+                playlist_id: None,
+                playback_key: playback.playback_key,
+                title: playback.title,
+                is_live_playback: is_live_playback.unwrap_or(playback.is_live_playback),
+                superseded: playback.superseded,
+            },
+            playlist_entry_count,
+        });
+    };
+    let item_count = u32::try_from(unique_prepared_entry_count(&prepared_playlist))
+        .map_err(|_| "playlist source has too many entries".to_string())?;
+    if item_count == 0 {
+        return Err("playlist source contains no playable entries".to_string());
+    }
+    let suggested_name = prepared_playlist.name.clone();
+    state.playback_load_coordinator.execute_if_current(generation, || {
+    let operation_id = state.playlist_source_operations.begin(
+        client_id.to_string(),
+        generation,
+        prepared_playlist,
+        playback_key,
+        playback_title,
+    )?;
+    publish_source_load_state(&app, &state, false, None, None);
+    Ok(PreparePlaylistSourceOperationResultDto::ClientActionRequired {
+        action: PlaylistSourceClientActionDto {
+            operation_id,
+            suggested_name,
+            item_count,
+            source_label: Some(source_label),
+        },
+        is_live_playback,
+        playlist_entry_count,
+    })
+    }).unwrap_or_else(|| Ok(superseded_playlist_preparation()))
+}
+
+enum PreparedPlaylistSourceOperation {
+    DirectPlayback {
+        playback_key: String,
+        playback_title: Option<String>,
+        is_live_playback: Option<bool>,
+        playlist_entry_count: Option<u32>,
+        resolution_error: Option<String>,
+    },
+    ClientActionRequired {
+        prepared_playlist: crate::core::playlist_service::PreparedPlaylist,
+        playback_key: String,
+        playback_title: Option<String>,
+        source_label: String,
+        is_live_playback: Option<bool>,
+        playlist_entry_count: Option<u32>,
+    },
+}
+
+/// Applies a client-local confirmation to a prepared operation. Import and playback are performed
+/// by Core so a failed persistence transaction cannot leave an empty playlist behind.
+#[tauri::command]
+pub(crate) async fn continue_playlist_source_operation(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    request: ContinuePlaylistSourceOperationDto,
+) -> Result<PlaylistSourceContinuationResultDto, String> {
+    let client_id = request.client_id.trim();
+    let operation_id = request.operation_id.trim();
+    if client_id.is_empty() || operation_id.is_empty() {
+        return Err("playlist source clientId and operationId are required".to_string());
+    }
+    let claim = state
+        .playlist_source_operations
+        .claim(client_id, operation_id)?;
+    let crate::core::playlist_source_operations::PlaylistSourceOperationClaim::Execute {
+        generation,
+        mut prepared_playlist,
+        playback_key,
+        playback_title,
+    } = claim else {
+        let crate::core::playlist_source_operations::PlaylistSourceOperationClaim::Completed(outcome) = claim else { unreachable!() };
+        return outcome;
+    };
+    if state.playback_load_coordinator.current() != generation {
+        let result = superseded_playlist_result();
+        state.playlist_source_operations.complete(client_id.to_string(), operation_id.to_string(), Ok(result.clone()))?;
+        return Ok(result);
+    }
+    let _admission_lock = state.playback_command_lock.lock().await;
+    if state.playback_load_coordinator.current() != generation {
+        let result = superseded_playlist_result();
+        state.playlist_source_operations.complete(client_id.to_string(), operation_id.to_string(), Ok(result.clone()))?;
+        return Ok(result);
+    }
+    let playlist_id = state.playback_load_coordinator.execute_if_current(generation, || {
+    let playlist_id = if request.create_playlist {
+        if let Some(name) = request.playlist_name {
+            let name = name.trim();
+            if !name.is_empty() {
+                prepared_playlist.name = name.to_string();
+            }
+        }
+        let playlist = state
+            .playlist_service
+            .import_prepared_playlist_as_playback(&app, prepared_playlist);
+        let playlist = match playlist {
+            Ok(playlist) => playlist,
+            Err(error) => {
+                state.playlist_source_operations.release(client_id, operation_id)?;
+                return Err(error);
+            }
+        };
+        let snapshot = match state.playlist_service.publish_snapshot(&app) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                state.playlist_source_operations.complete(
+                    client_id.to_string(), operation_id.to_string(), Err(error.clone()),
+                )?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = app.emit("playlist-snapshot", snapshot) {
+            let error = error.to_string();
+            state.playlist_source_operations.complete(
+                client_id.to_string(), operation_id.to_string(), Err(error.clone()),
+            )?;
+            return Err(error);
+        }
+        Some(playlist.id)
+    } else {
+        None
+    };
+    Ok(playlist_id)
+    });
+    let playlist_id = match playlist_id {
+        Some(result) => result?,
+        None => {
+            let result = superseded_playlist_result();
+            state.playlist_source_operations.complete(client_id.to_string(), operation_id.to_string(), Ok(result.clone()))?;
+            return Ok(result);
+        }
+    };
+    drop(_admission_lock);
+    let playback = load_source_for_generation(
+        &app,
+        &state,
+        LoadPlaybackSourcePayload::new(playback_key, playback_title)
+            .with_request_id(client_id.to_string())
+            .with_playlist_id(playlist_id.clone()),
+        generation,
+    ).await;
+    let playback = match playback {
+        Ok(playback) => playback,
+        Err(error) => {
+            if playlist_id.is_some() {
+                state.playlist_source_operations.complete(
+                    client_id.to_string(), operation_id.to_string(), Err(error.clone()),
+                )?;
+            } else {
+                state.playlist_source_operations.release(client_id, operation_id)?;
+            }
+            return Err(error);
+        }
+    };
+    let result = PlaylistSourceContinuationResultDto {
+        playlist_id,
+        playback_key: playback.playback_key,
+        title: playback.title,
+        is_live_playback: playback.is_live_playback,
+        superseded: playback.superseded,
+    };
+    state.playlist_source_operations.complete(
+        client_id.to_string(),
+        operation_id.to_string(),
+        Ok(result.clone()),
+    )?;
+    Ok(result)
+}
+
+fn normalize_playlist_sources(sources: Vec<String>) -> Vec<String> {
+    let mut unique = std::collections::HashSet::new();
+    sources
+        .into_iter()
+        .map(|source| source.trim().to_string())
+        .filter(|source| !source.is_empty() && unique.insert(source.clone()))
+        .collect()
+}
+
+fn unique_prepared_entry_count(prepared_playlist: &crate::core::playlist_service::PreparedPlaylist) -> usize {
+    prepared_playlist
+        .entries
+        .iter()
+        .map(|entry| entry.path.trim())
+        .filter(|path| !path.is_empty())
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+}
+
+async fn prepare_playlist_source_operation_data(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    sources: Vec<String>,
+    preferred_title: Option<String>,
+) -> Result<PreparedPlaylistSourceOperation, String> {
+    if sources.len() > 1 {
+        let fallback_name = next_default_playlist_name(state, app)?;
+        let name = derive_playlist_name_from_paths(&sources, &fallback_name);
+        let entries = sources
+            .iter()
+            .enumerate()
+            .map(|(index, path)| crate::core::playlist_service::PreparedPlaylistEntry {
+                path: path.clone(),
+                title: None,
+                artwork_ref: None,
+                added_at: crate::store::media_db::now_millis() + index as i64,
+            })
+            .collect();
+        return Ok(PreparedPlaylistSourceOperation::ClientActionRequired {
+            prepared_playlist: crate::core::playlist_service::PreparedPlaylist { name, entries },
+            playback_key: sources[0].clone(),
+            playback_title: preferred_title,
+            source_label: common_playlist_source_label(&sources),
+            is_live_playback: None,
+            playlist_entry_count: None,
+        });
+    }
+
+    let source = &sources[0];
+    if is_youtube_playlist_source(source) {
+        let resolved = match crate::ytdlp::resolve_playlist(app, source).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                log::warn!("YouTube playlist preparation failed: {}", crate::ytdlp::redact_error_for_log(&error));
+                return Ok(PreparedPlaylistSourceOperation::DirectPlayback {
+                    playback_key: source.clone(),
+                    playback_title: preferred_title,
+                    is_live_playback: None,
+                    playlist_entry_count: None,
+                    resolution_error: Some(crate::ytdlp::format_failure_message(&error)),
+                });
+            }
+        };
+        let Some(first_entry) = resolved.entries.first() else {
+            log::warn!("YouTube playlist preparation fell back to original source: no playable entries");
+            return Ok(direct_playlist_source_playback(
+                source.clone(),
+                preferred_title,
+                None,
+                None,
+            ));
+        };
+        let playback_key = first_entry.url.clone();
+        let playback_title = first_entry.title.clone();
+        let entries = resolved
+            .entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| crate::core::playlist_service::PreparedPlaylistEntry {
+                path: entry.url,
+                title: entry.title,
+                artwork_ref: None,
+                added_at: crate::store::media_db::now_millis() + index as i64,
+            })
+            .collect();
+        return Ok(PreparedPlaylistSourceOperation::ClientActionRequired {
+            prepared_playlist: crate::core::playlist_service::PreparedPlaylist {
+                name: resolved.title.unwrap_or_else(|| "YouTube Playlist".to_string()),
+                entries,
+            },
+            playback_key,
+            playback_title: playback_title.or(preferred_title),
+            source_label: source.clone(),
+            is_live_playback: None,
+            playlist_entry_count: None,
+        });
+    }
+
+    if !is_playlist_source(source) {
+        return Ok(direct_playlist_source_playback(
+            source.clone(),
+            preferred_title,
+            None,
+            None,
+        ));
+    }
+    let parse_app = app.clone();
+    let parse_source = source.clone();
+    let parsed = match tokio::task::spawn_blocking(move || {
+        parse_playlist_source_inner(&parse_app, &parse_source)
+    })
+    .await
+    {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(error)) => {
+            log::warn!("playlist source preparation fell back to original source: {error}");
+            return Ok(direct_playlist_source_playback(
+                source.clone(),
+                preferred_title,
+                None,
+                None,
+            ));
+        }
+        Err(error) => {
+            log::warn!("playlist source preparation task failed; falling back to original source: {error}");
+            return Ok(direct_playlist_source_playback(
+                source.clone(),
+                preferred_title,
+                None,
+                None,
+            ));
+        }
+    };
+    if parsed.metadata.has_hls_tags {
+        return Ok(direct_playlist_source_playback(
+            source.clone(),
+            preferred_title,
+            Some(is_live_hls_playlist(&parsed.metadata)),
+            None,
+        ));
+    }
+    let Some(first_entry) = parsed.entries.first() else {
+        return Ok(direct_playlist_source_playback(
+            source.clone(),
+            preferred_title,
+            None,
+            None,
+        ));
+    };
+    if parsed.entries.len() == 1 {
+        return Ok(direct_playlist_source_playback(
+            first_entry.path.clone(),
+            first_entry.title.clone().or(preferred_title),
+            Some(true),
+            Some(1),
+        ));
+    }
+    let fallback_name = next_default_playlist_name(state, app)?;
+    let name = playlist_name_from_source(source).unwrap_or(fallback_name);
+    let playback_key = first_entry.path.clone();
+    let playback_title = first_entry.title.clone().or(preferred_title);
+    let playlist_entry_count = u32::try_from(parsed.entries.len())
+        .map_err(|_| "playlist source has too many entries".to_string())?;
+    let entries = parsed
+        .entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| crate::core::playlist_service::PreparedPlaylistEntry {
+            path: entry.path,
+            title: entry.title,
+            artwork_ref: entry.icon,
+            added_at: crate::store::media_db::now_millis() + index as i64,
+        })
+        .collect();
+    Ok(PreparedPlaylistSourceOperation::ClientActionRequired {
+        prepared_playlist: crate::core::playlist_service::PreparedPlaylist { name, entries },
+        playback_key,
+        playback_title,
+        source_label: source.clone(),
+        is_live_playback: Some(true),
+        playlist_entry_count: Some(playlist_entry_count),
+    })
+}
+
+fn direct_playlist_source_playback(
+    playback_key: String,
+    playback_title: Option<String>,
+    is_live_playback: Option<bool>,
+    playlist_entry_count: Option<u32>,
+) -> PreparedPlaylistSourceOperation {
+    PreparedPlaylistSourceOperation::DirectPlayback {
+        playback_key,
+        playback_title,
+        is_live_playback,
+        playlist_entry_count,
+        resolution_error: None,
+    }
+}
+
+fn is_playlist_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    let path = url::Url::parse(trimmed)
+        .ok()
+        .map(|url| url.path().to_string())
+        .unwrap_or_else(|| trimmed.to_string());
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".m3u") || path.ends_with(".m3u8")
+}
+
+fn is_live_hls_playlist(metadata: &ParsedPlaylistMetadata) -> bool {
+    !metadata.has_end_list
+        && !matches!(metadata.playlist_type.as_deref(), Some(value) if value.eq_ignore_ascii_case("VOD"))
+}
+
+fn is_youtube_playlist_source(source: &str) -> bool {
+    let Ok(url) = url::Url::parse(source.trim()) else { return false; };
+    matches!(url.host_str(), Some("youtube.com" | "www.youtube.com" | "music.youtube.com"))
+        && (url.path() == "/playlist" || url.path().starts_with("/show/"))
+}
+
+fn playlist_name_from_source(source: &str) -> Option<String> {
+    let path = url::Url::parse(source)
+        .ok()
+        .map(|url| url.path().to_string())
+        .unwrap_or_else(|| source.to_string());
+    Path::new(&path)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+fn next_default_playlist_name(state: &AppState, app: &tauri::AppHandle) -> Result<String, String> {
+    let count = state
+        .playlist_service
+        .list_summaries(app)?
+        .into_iter()
+        .filter(|playlist| !playlist.is_protected)
+        .count();
+    Ok(format!("Playlist {}", count + 1))
+}
+
+fn normalize_optional_title(value: String) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn derive_playlist_name_from_paths(paths: &[String], fallback: &str) -> String {
+    let item_names = paths
+        .iter()
+        .filter_map(|path| playlist_name_from_source(path))
+        .collect::<Vec<_>>();
+    if item_names.is_empty() {
+        return fallback.to_string();
+    }
+    if item_names.iter().all(|name| name.chars().all(|character| character.is_ascii_digit())) {
+        if let Some(parent) = paths.first().and_then(|path| Path::new(path).parent()).and_then(|path| path.file_name()).and_then(|name| name.to_str()).filter(|name| !name.trim().is_empty()) {
+            return parent.to_string();
+        }
+    }
+    if item_names.len() == 1 {
+        return item_names[0].clone();
+    }
+    let mut prefix = item_names[0].clone();
+    for name in item_names.iter().skip(1) {
+        while !prefix.is_empty() && !name.starts_with(&prefix) {
+            prefix.pop();
+        }
+    }
+    let prefix = prefix.trim_end_matches(|character: char| character.is_whitespace() || matches!(character, '.' | '_' | '-')).trim();
+    if prefix.chars().count() >= 2 { prefix.to_string() } else { item_names[0].clone() }
+}
+
+fn common_playlist_source_label(sources: &[String]) -> String {
+    let first = sources.first().cloned().unwrap_or_default();
+    let parent = Path::new(&first).parent().and_then(|path| path.to_str());
+    let label = match parent {
+        Some(parent) if sources.iter().all(|source| Path::new(source).parent().and_then(|path| path.to_str()) == Some(parent)) => parent.to_string(),
+        _ => first,
+    };
+    collapse_home_playlist_source_label(&label)
+}
+
+fn collapse_home_playlist_source_label(value: &str) -> String {
+    let Some(rest) = value.strip_prefix("/Users/") else { return value.to_string(); };
+    let Some(separator) = rest.find('/') else { return value.to_string(); };
+    format!("~{}", &rest[separator..])
+}
+
+pub(crate) struct PreparedSourceLoad {
+    generation: u64,
+    source_key: String,
+    request_id: Option<String>,
+    resume_position: f64,
+    auto_play: bool,
+    prepared: crate::playback_source::load::PreparedPlaybackSource,
+    effective_title: Option<String>,
+    playlist_id: Option<String>,
+}
+
+impl PreparedSourceLoad {
+    pub(crate) fn with_playlist_id(mut self, playlist_id: Option<String>) -> Self {
+        self.playlist_id = playlist_id;
+        self
+    }
+}
+
+async fn admit_source_load_request(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    key: &str,
+    request_id: Option<String>,
+) -> Option<u64> {
+    let cancellation_revision = state.playback_load_coordinator.cancellation_revision();
+    let _admission_lock = state.playback_command_lock.lock().await;
+    begin_source_load_if_not_cancelled(app, state, key, request_id, cancellation_revision)
+}
+
+/// Caller holds playback admission. Stop can still cancel an older queued request before it starts.
+pub(crate) fn begin_source_load_if_not_cancelled(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    key: &str,
+    request_id: Option<String>,
+    cancellation_revision: u64,
+) -> Option<u64> {
+    let generation = state.playback_load_coordinator.begin_request_if_not_cancelled(
+        cancellation_revision, key.trim().to_string(), request_id.clone(),
+    )?;
+    state.playback_load_coordinator.execute_if_current(generation, || {
+        publish_source_load_started(app, state, generation, key.trim(), request_id.as_deref());
+    });
+    Some(generation)
+}
+
+pub(crate) fn publish_source_load_cancelled(app: &tauri::AppHandle, cancelled: crate::core::playback_loading::CancelledPlaybackLoad) {
+    if let Err(error) = app.emit("playback-load-cancelled", cancelled) {
+        log::warn!("failed to emit cancelled playback load: {error}");
+    }
+}
+
+/// Async resolution never holds playback admission. Only the final mutation is serialized.
+pub(crate) async fn load_source(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    payload: LoadPlaybackSourcePayload,
+) -> Result<LoadPlaybackSourceResult, String> {
+    if payload.key_or_url.trim().is_empty() {
+        return Err("playback source cannot be empty".to_string());
+    }
+    let Some(generation) = admit_source_load_request(app, state, &payload.key_or_url, payload.request_id.clone()).await else {
+        return Ok(superseded_load_result());
+    };
+    load_source_for_generation(app, state, payload, generation).await
+}
+
+pub(crate) async fn load_source_for_generation(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    payload: LoadPlaybackSourcePayload,
+    generation: u64,
+) -> Result<LoadPlaybackSourceResult, String> {
+    let Some(prepared) = prepare_source_load(app, state, payload, generation, true).await? else {
+        return Ok(superseded_load_result());
+    };
+    let _admission_lock = state.playback_command_lock.lock().await;
+    let Some(output) = state.playback_load_coordinator.execute_if_current(generation, || {
+        PlaybackService::current_output_target(state)
+    }) else {
+        return Ok(superseded_load_result());
+    };
+    // A desktop open targets local mpv. Retire the receiver only after preparation has succeeded,
+    // while admission prevents the old cast from advancing against the new local source.
+    if matches!(output, PlaybackOutputTarget::Cast { .. }) {
+        if let Err(error) = crate::commands::casting::disconnect_active_cast_locked(app, state).await {
+            // The cast session has already been retired even if receiver or mirror cleanup fails.
+            log::warn!("casting: error while returning to local playback: {}", error.message);
+        }
+    }
+    commit_source_load_locked(app, state, prepared, None)
+}
+
+pub(crate) async fn prepare_source_load(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    payload: LoadPlaybackSourcePayload,
+    generation: u64,
+    publish_preparation: bool,
+) -> Result<Option<PreparedSourceLoad>, String> {
+    state.playback_load_coordinator.run_until_current(generation,
+        prepare_source_load_inner(app, state, payload, generation, publish_preparation),
+    ).await.unwrap_or(Ok(None))
+}
+
+async fn prepare_source_load_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    payload: LoadPlaybackSourcePayload,
+    generation: u64,
+    publish_preparation: bool,
+) -> Result<Option<PreparedSourceLoad>, String> {
+    let request_key = payload.key_or_url.trim().to_string();
+    let request_id = payload.request_id.clone();
+    let preferred_title = payload.preferred_title.and_then(|t| {
+        let trimmed = t.trim().to_string();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    });
+    if request_key.is_empty() {
+        return Err("playback source cannot be empty".to_string());
+    }
+    if state.playback_load_coordinator.current() != generation {
+        return Ok(None);
+    }
+    if publish_preparation {
+        state.playback_load_coordinator.execute_if_current(generation, || {
+            publish_source_load_started(app, state, generation, &request_key, request_id.as_deref());
+        });
+    }
+    if let Err(error) = crate::flush_pending_play_history_entry(&app) {
+        log::warn!("failed to flush playback history before loading source: {error}");
+    }
+    let source = match crate::playback_source::resolve::resolve(&app, &request_key).await {
+        Ok(source) => source,
+        Err(error) => {
+            return source_load_error_or_superseded(
+                &app,
+                &state,
+                generation,
+                &request_key,
+                error,
+                publish_preparation,
+            );
+        }
+    };
+    let source_key = source.playback_key().to_string();
+    if publish_preparation {
+        state.playback_load_coordinator.update_target(generation, source_key.clone());
+        if state.playback_load_coordinator.execute_if_current(generation, || {
+            publish_source_load_started(app, state, generation, &source_key, request_id.as_deref());
+        }).is_none() {
+            return Ok(None);
+        }
+    }
+    let skip_intro_seconds = load_skip_intro_seconds(&app);
+    let resume_position = match payload.resume_position {
+        Some(position) if position.is_finite() && position >= 0.0 => position,
+        Some(_) => {
+            return source_load_error_or_superseded(
+                &app,
+                &state,
+                generation,
+                &source_key,
+                "resume position must be a non-negative finite number".to_string(),
+                publish_preparation,
+            );
+        }
+        None => match crate::store::play_history::resolve_resume_position(
+            &app,
+            &source_key,
+            skip_intro_seconds,
+        ) {
+        Ok(position) => position,
+        Err(error) => {
+            log::warn!("failed to resolve playback resume position: {error}");
+            if skip_intro_seconds.is_finite() {
+                skip_intro_seconds.max(0.0)
+            } else {
+                0.0
+            }
+        }
+        },
+    };
+    let prepared = match crate::playback_source::load::prepare(&app, source, payload.resolution_error).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return source_load_error_or_superseded(
+                &app,
+                &state,
+                generation,
+                &source_key,
+                error,
+                publish_preparation,
+            );
+        }
+    };
+    if let Some(error) = prepared.resolution_error.as_ref() {
+        state.playback_load_coordinator.record_resolution_error(generation, error.clone());
+    }
+    let effective_title = preferred_title.or(prepared.title.clone());
+    Ok(Some(PreparedSourceLoad {
+        generation,
+        source_key,
+        request_id,
+        resume_position,
+        auto_play: payload.auto_play,
+        prepared,
+        effective_title,
+        playlist_id: payload.playback_playlist_id,
+    }))
+}
+
+/// Caller holds playback_command_lock; generation validation and mpv/state commit are atomic.
+pub(crate) fn commit_source_load_locked(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    source: PreparedSourceLoad,
+    cast: Option<&CastSnapshotDto>,
+) -> Result<LoadPlaybackSourceResult, String> {
+    let PreparedSourceLoad {
+        generation, source_key, request_id, resume_position, auto_play, prepared, effective_title, playlist_id,
+    } = source;
+    let mpv_load_options = prepared.mpv_load_options.clone();
+    let track_preferences = crate::store::track_preferences::load(app, &source_key)
+        .unwrap_or_else(|error| {
+            log::warn!("failed to load track preferences: {error}");
+            Default::default()
+        });
+    let subtitles_disabled = crate::store::ui_state_store::load_setting_value(app, "DISABLE_SUBTITLES")
+        .ok().flatten().as_deref() == Some("On");
+    let load_result = state
+        .playback_load_coordinator
+        .execute_if_current(generation, || {
+            // Disconnect records its intent before acquiring playback admission and can
+            // arrive while the local settings and track preferences are being read.
+            if cast.is_some() {
+                if state.casting_service.disconnect_pending() {
+                    return Ok(superseded_load_result());
+                }
+                publish_source_load_started(app, state, generation, &source_key, request_id.as_deref());
+            }
+            if let Some(playlist_id) = playlist_id {
+                state.navigation_service.set_playback_playlist_id(Some(playlist_id));
+            }
+            state.track_selection.begin(generation, source_key.clone(), track_preferences, subtitles_disabled);
+            if let Err(error) = app.emit(
+                "playback-load-prepared",
+                PlaybackLoadPreparedPayload {
+                    generation,
+                    playback_key: source_key.clone(),
+                    resume_position,
+                    request_id: request_id.clone(),
+                },
+            ) {
+                log::warn!("failed to emit prepared playback load: {error}");
+            }
+            {
+                let mut pending_loads = state
+                    .pending_playback_loads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending_loads.push_back((generation, source_key.clone()));
+            }
+            match with_mpv_state(state, |mpv_guard| {
+                let load_options = crate::core::playback_loading::PlaybackLoadOptions::from_optional(
+                    Some(resume_position), Some(auto_play), Some(state.playback_state.current().speed),
+                )?;
+                mpv_set_option_string_checked(
+                    mpv_guard,
+                    "force-media-title",
+                    effective_title.as_deref().unwrap_or(""),
+                )?;
+                crate::core::playback_loading::load(
+                    mpv_guard,
+                    &prepared.playback_url,
+                    &mpv_load_options,
+                    load_options,
+                    prepared.command_mode,
+                )
+            }) {
+                Ok(()) => {
+                    let playback_session_id = uuid::Uuid::now_v7().to_string();
+                    {
+                        let mut current_playback_key = state
+                            .current_playback_key
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *current_playback_key = Some(source_key.clone());
+                    }
+                    // Use preferred_title (from playlist) if available, otherwise
+                    // fall back to the title resolved by the source preparer.
+                    let playback_playlist_id = state
+                        .navigation_service
+                        .playlist_navigation_context()
+                        .playback_playlist_id;
+                    let snapshot = state.playback_state.update(|snapshot| {
+                        snapshot.playback_session_id = Some(playback_session_id);
+                        snapshot.playback_key = Some(source_key.clone());
+                        snapshot.playback_playlist_id = playback_playlist_id;
+                        snapshot.source_loading = false;
+                        snapshot.source_loading_key = None;
+                        snapshot.source_load_error = None;
+                        if let Some(cast) = cast {
+                            PlaybackService::apply_cast_presentation(snapshot, cast, Some(cast.position), true);
+                        }
+                        if let Some(ref title) = effective_title {
+                            snapshot.title = Some(title.clone());
+                        }
+                    });
+                    if let Err(error) = app.emit("playback-snapshot", snapshot) {
+                        log::warn!("failed to emit loaded source snapshot: {error}");
+                    }
+                    Ok(LoadPlaybackSourceResult {
+                        playback_key: Some(source_key.clone()),
+                        title: effective_title,
+                        is_live_playback: prepared.is_live_playback,
+                        superseded: false,
+                    })
+                }
+                Err(error) => {
+                    {
+                        let mut pending_loads = state
+                            .pending_playback_loads
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        pending_loads.retain(|(pending_generation, _)| {
+                            *pending_generation != generation
+                        });
+                    }
+                    publish_source_load_state(
+                        &app,
+                        &state,
+                        false,
+                        Some(source_key),
+                        Some(error.clone()),
+                    );
+                    Err(error)
+                }
+            }
+        });
+    load_result.unwrap_or_else(|| Ok(superseded_load_result()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_skip_intro_seconds, LoadPlaybackSourcePayload, PlaybackLoadPreparedPayload, PlaybackLoadStartedPayload};
+
+    #[test]
+    fn started_events_bind_unprepared_requests_to_their_source_snapshot_revision() {
+        for request_id in [None, Some("desktop-open-1".to_string())] {
+            let payload = serde_json::to_value(PlaybackLoadStartedPayload {
+                generation: 41,
+                playback_key: "https://example.invalid/watch".to_string(),
+                request_id: request_id.clone(),
+                revision: 97,
+            }).unwrap();
+            assert_eq!(payload, serde_json::json!({
+                "generation": 41,
+                "playbackKey": "https://example.invalid/watch",
+                "requestId": request_id,
+                "revision": 97,
+            }));
+        }
+    }
+
+    #[test]
+    fn preserves_optional_client_request_identity_in_prepared_events() {
+        let payload: LoadPlaybackSourcePayload = serde_json::from_value(serde_json::json!({
+            "keyOrUrl": "https://example.invalid/video.mp4",
+            "requestId": "desktop-open-42",
+        })).unwrap();
+        let prepared = serde_json::to_value(PlaybackLoadPreparedPayload {
+            generation: 42,
+            playback_key: "/media/resolved.mp4".to_string(),
+            resume_position: 12.0,
+            request_id: payload.request_id,
+        }).unwrap();
+        assert_eq!(prepared["requestId"], "desktop-open-42");
+        assert_eq!(prepared["generation"], 42);
+        assert_eq!(prepared["playbackKey"], "/media/resolved.mp4");
+    }
+
+    #[test]
+    fn accepts_legacy_load_requests_without_a_client_request_id() {
+        let payload: LoadPlaybackSourcePayload = serde_json::from_value(serde_json::json!({
+            "keyOrUrl": "/media/video.mp4",
+        })).unwrap();
+        assert!(payload.request_id.is_none());
+        assert!(LoadPlaybackSourcePayload::new("/media/video.mp4".to_string(), None).request_id.is_none());
+    }
+
+    #[test]
+    fn playlist_resolution_diagnostics_are_owned_by_the_backend() {
+        let payload: LoadPlaybackSourcePayload = serde_json::from_value(serde_json::json!({
+            "keyOrUrl": "https://example.invalid/playlist",
+            "resolutionError": "client supplied diagnostic",
+        })).unwrap();
+        assert!(payload.resolution_error.is_none());
+        let payload = payload.with_resolution_error(Some("first playlist extraction failure".to_string()));
+        assert_eq!(payload.resolution_error.as_deref(), Some("first playlist extraction failure"));
+    }
+
+    #[test]
+    fn parses_positive_skip_intro_seconds() {
+        assert_eq!(parse_skip_intro_seconds(Some("15.5".to_string())), 15.5);
+    }
+
+    #[test]
+    fn defaults_invalid_skip_intro_seconds_to_zero() {
+        assert_eq!(parse_skip_intro_seconds(None), 0.0);
+        assert_eq!(parse_skip_intro_seconds(Some("".to_string())), 0.0);
+        assert_eq!(parse_skip_intro_seconds(Some("invalid".to_string())), 0.0);
+        assert_eq!(parse_skip_intro_seconds(Some("-5".to_string())), 0.0);
+        assert_eq!(parse_skip_intro_seconds(Some("NaN".to_string())), 0.0);
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RuntimeVersions {
+    nira_version: String,
+    mpv_version: Option<String>,
+    ffmpeg_version: Option<String>,
+}
+
+fn normalize_mpv_version(value: Option<String>) -> Option<String> {
+    value.map(|raw| raw.trim().to_string()).and_then(|trimmed| {
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.strip_prefix("mpv ").unwrap_or(&trimmed).to_string())
+        }
+    })
+}
+
+fn normalize_generic_version(value: Option<String>) -> Option<String> {
+    value.map(|raw| raw.trim().to_string()).and_then(|trimmed| {
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    })
+}
+
+#[tauri::command]
+pub(crate) fn get_runtime_versions(
+    state: tauri::State<'_, AppState>,
+) -> Result<RuntimeVersions, String> {
+    let (mpv_version, ffmpeg_version) = with_mpv(&state, |mpv_guard| {
+        Ok((
+            mpv_guard.get_property_string("mpv-version").ok(),
+            mpv_guard.get_property_string("ffmpeg-version").ok(),
+        ))
+    })?;
+
+    Ok(RuntimeVersions {
+        nira_version: env!("CARGO_PKG_VERSION").to_string(),
+        mpv_version: normalize_mpv_version(mpv_version),
+        ffmpeg_version: normalize_generic_version(ffmpeg_version),
+    })
+}
+
+fn resolve_local_media_path(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        let parsed = url::Url::parse(trimmed).ok()?;
+        if parsed.scheme() == "file" {
+            return parsed.to_file_path().ok();
+        }
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+#[tauri::command]
+pub(crate) fn get_media_file_size(path: String) -> Result<Option<u64>, String> {
+    let Some(local_path) = resolve_local_media_path(&path) else {
+        return Ok(None);
+    };
+    if !local_path.is_file() {
+        return Ok(None);
+    }
+    match std::fs::metadata(local_path) {
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(_) => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub(crate) fn list_local_media_siblings(path: String) -> Result<Vec<String>, String> {
+    let Some(local_path) = resolve_local_media_path(&path) else {
+        return Ok(Vec::new());
+    };
+    if !local_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let Some(parent) = local_path.parent() else {
+        return Ok(Vec::new());
+    };
+
+    let mut files: Vec<PathBuf> = std::fs::read_dir(parent)
+        .map_err(|error| error.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|entry_path| entry_path.is_file())
+        .collect();
+
+    files.sort_by(|left, right| {
+        let left_name = left
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        let right_name = right
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_lowercase();
+        left_name.cmp(&right_name)
+    });
+
+    Ok(files
+        .into_iter()
+        .map(|entry_path| entry_path.to_string_lossy().into_owned())
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) fn consume_pending_open_files(
+    state: tauri::State<'_, OpenFileState>,
+) -> Result<Vec<String>, String> {
+    let mut pending = state.pending_paths.lock().map_err(|e| e.to_string())?;
+    Ok(std::mem::take(&mut *pending))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResolveYoutubePlaylistPayload {
+    url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResolvedYoutubePlaylistEntry {
+    url: String,
+    title: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResolvedYoutubePlaylist {
+    playlist_title: Option<String>,
+    entries: Vec<ResolvedYoutubePlaylistEntry>,
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_youtube_playlist(
+    app: tauri::AppHandle,
+    payload: ResolveYoutubePlaylistPayload,
+) -> Result<ResolvedYoutubePlaylist, String> {
+    let resolved = crate::ytdlp::resolve_playlist(&app, &payload.url).await.map_err(|error| {
+        log::warn!("YouTube playlist resolution failed: {}", crate::ytdlp::redact_error_for_log(&error));
+        crate::ytdlp::format_failure_message(&error)
+    })?;
+    Ok(ResolvedYoutubePlaylist {
+        playlist_title: resolved.title,
+        entries: resolved
+            .entries
+            .into_iter()
+            .map(|entry| ResolvedYoutubePlaylistEntry {
+                url: entry.url,
+                title: entry.title,
+            })
+            .collect(),
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsePlaylistFilePayload {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsePlaylistSourcePayload {
+    source: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsedPlaylistEntry {
+    pub(crate) path: String,
+    pub(crate) title: Option<String>,
+    pub(crate) icon: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsedPlaylistMetadata {
+    pub(crate) has_end_list: bool,
+    pub(crate) playlist_type: Option<String>,
+    pub(crate) target_duration: Option<f64>,
+    pub(crate) has_hls_tags: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParsedPlaylistFile {
+    pub(crate) entries: Vec<ParsedPlaylistEntry>,
+    pub(crate) metadata: ParsedPlaylistMetadata,
+}
+
+enum PlaylistBase<'a> {
+    Local(&'a Path),
+    Remote(url::Url),
+}
+
+fn is_absolute_local_path(candidate: &str) -> bool {
+    let path = Path::new(candidate);
+    if path.is_absolute() {
+        return true;
+    }
+    let bytes = candidate.as_bytes();
+    bytes.len() >= 3
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+        && bytes[0].is_ascii_alphabetic()
+}
+
+fn resolve_playlist_entry_path(base: &PlaylistBase<'_>, raw: &str) -> Option<String> {
+    let candidate = raw.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(candidate) {
+        if !parsed.scheme().is_empty() {
+            return Some(candidate.to_string());
+        }
+    }
+    if is_absolute_local_path(candidate) {
+        return Some(candidate.to_string());
+    }
+    match base {
+        PlaylistBase::Local(base_dir) => {
+            Some(base_dir.join(candidate).to_string_lossy().into_owned())
+        }
+        PlaylistBase::Remote(base_url) => {
+            base_url.join(candidate).ok().map(|item| item.to_string())
+        }
+    }
+}
+
+fn parse_extinf_attribute(line: &str, key: &str) -> Option<String> {
+    let key_prefix = format!("{}=", key);
+    let lower_line = line.to_ascii_lowercase();
+    let start = lower_line.find(&key_prefix)? + key_prefix.len();
+    let rest = &line[start..];
+    let value = if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        &stripped[..end]
+    } else {
+        rest.split_whitespace().next().unwrap_or_default()
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_extinf_title(line: &str) -> Option<String> {
+    let mut in_quotes = false;
+    let mut comma_index = None;
+    for (index, ch) in line.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ',' && !in_quotes {
+            comma_index = Some(index);
+            break;
+        }
+    }
+    let comma_index = comma_index?;
+    let title = line[(comma_index + 1)..].trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_string())
+    }
+}
+
+fn parse_extinf_icon(line: &str, base: &PlaylistBase<'_>) -> Option<String> {
+    parse_extinf_attribute(line, "tvg-logo")
+        .or_else(|| parse_extinf_attribute(line, "logo"))
+        .and_then(|raw| resolve_playlist_entry_path(base, &raw))
+}
+
+fn parse_playlist_type(line: &str) -> Option<String> {
+    let value = line.split_once(':')?.1.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_ascii_uppercase())
+    }
+}
+
+fn parse_target_duration(line: &str) -> Option<f64> {
+    line.split_once(':')?.1.trim().parse::<f64>().ok()
+}
+
+fn parse_m3u_playlist(content: &str, base: &PlaylistBase<'_>) -> ParsedPlaylistFile {
+    let mut entries = Vec::new();
+    let mut pending_title: Option<String> = None;
+    let mut pending_icon: Option<String> = None;
+    let mut metadata = ParsedPlaylistMetadata::default();
+
+    for (index, line) in content.lines().enumerate() {
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
+        if trimmed.is_empty() {
+            log::debug!("playlist parse: skip empty line {}", index + 1);
+            continue;
+        }
+        if let Some(stripped) = trimmed.strip_prefix("#EXTINF:") {
+            pending_title = parse_extinf_title(stripped);
+            pending_icon = parse_extinf_icon(stripped, base);
+            log::debug!(
+                "playlist parse: line {} extinf title={:?} icon={:?}",
+                index + 1,
+                pending_title,
+                pending_icon
+            );
+            continue;
+        }
+        if trimmed.starts_with("#EXT-X-") {
+            metadata.has_hls_tags = true;
+            if trimmed.eq_ignore_ascii_case("#EXT-X-ENDLIST") {
+                metadata.has_end_list = true;
+            } else if trimmed
+                .to_ascii_uppercase()
+                .starts_with("#EXT-X-PLAYLIST-TYPE:")
+            {
+                metadata.playlist_type = parse_playlist_type(trimmed);
+            } else if trimmed
+                .to_ascii_uppercase()
+                .starts_with("#EXT-X-TARGETDURATION:")
+            {
+                metadata.target_duration = parse_target_duration(trimmed);
+            }
+        }
+        if trimmed.starts_with('#') {
+            log::debug!("playlist parse: line {} comment/metadata", index + 1);
+            continue;
+        }
+
+        let Some(path) = resolve_playlist_entry_path(base, trimmed) else {
+            log::debug!("playlist parse: line {} unresolved entry", index + 1);
+            continue;
+        };
+        let title = pending_title.take();
+        let icon = pending_icon.take();
+        log::debug!(
+            "playlist parse: line {} entry path={} title={:?} icon={:?}",
+            index + 1,
+            path,
+            title,
+            icon
+        );
+        entries.push(ParsedPlaylistEntry { path, title, icon });
+    }
+
+    ParsedPlaylistFile { entries, metadata }
+}
+
+pub(crate) fn parse_playlist_source_inner(
+    app: &tauri::AppHandle,
+    source: &str,
+) -> Result<ParsedPlaylistFile, String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err("Playlist source is empty".to_string());
+    }
+
+    if let Ok(url) = url::Url::parse(trimmed) {
+        if matches!(url.scheme(), "http" | "https") {
+            validate_remote_playlist_url(&url)?;
+            log::info!("playlist parse: start url={}", url);
+            crate::network::tls::ensure_rustls_crypto_provider();
+            let client = crate::network::proxy::configure_blocking_client_builder(
+                app,
+                reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(20))
+                    .redirect(crate::network::tls::no_tls_downgrade_redirects()),
+            )?
+            .build()
+                .map_err(|e| e.to_string())?;
+            let response = client.get(url.clone()).send().map_err(|e| e.to_string())?;
+            let status = response.status();
+            if !status.is_success() {
+                log::warn!("playlist parse: fetch failed url={} status={}", url, status);
+                return Err(format!("Playlist request failed: {}", status));
+            }
+            let content = read_bounded_blocking_text(response, MAX_REMOTE_PLAYLIST_BYTES, "Playlist")?;
+            log::debug!(
+                "playlist parse: loaded {} bytes from {}",
+                content.len(),
+                url
+            );
+            let parsed = parse_m3u_playlist(&content, &PlaylistBase::Remote(url.clone()));
+            log::info!(
+                "playlist parse: done url={} entries={} has_hls_tags={}",
+                url,
+                parsed.entries.len(),
+                parsed.metadata.has_hls_tags
+            );
+            return Ok(parsed);
+        }
+    }
+
+    let input_path = PathBuf::from(trimmed);
+    log::info!(
+        "playlist parse: start path={}",
+        input_path.to_string_lossy()
+    );
+    if !input_path.is_file() {
+        log::warn!(
+            "playlist parse: file not found path={}",
+            input_path.to_string_lossy()
+        );
+        return Err("Playlist file not found".to_string());
+    }
+    let content = std::fs::read_to_string(&input_path).map_err(|e| e.to_string())?;
+    log::debug!(
+        "playlist parse: loaded {} bytes from {}",
+        content.len(),
+        input_path.to_string_lossy()
+    );
+    let base_dir = input_path.parent().unwrap_or_else(|| Path::new(""));
+    let parsed = parse_m3u_playlist(&content, &PlaylistBase::Local(base_dir));
+    log::info!(
+        "playlist parse: done path={} entries={} has_hls_tags={}",
+        input_path.to_string_lossy(),
+        parsed.entries.len(),
+        parsed.metadata.has_hls_tags
+    );
+    Ok(parsed)
+}
+
+#[tauri::command]
+pub(crate) fn parse_playlist_file(
+    app: tauri::AppHandle,
+    payload: ParsePlaylistFilePayload,
+) -> Result<ParsedPlaylistFile, String> {
+    parse_playlist_source_inner(&app, &payload.path)
+}
+
+#[tauri::command]
+pub(crate) fn parse_playlist_source(
+    app: tauri::AppHandle,
+    payload: ParsePlaylistSourcePayload,
+) -> Result<ParsedPlaylistFile, String> {
+    parse_playlist_source_inner(&app, &payload.source)
+}
+
+pub(crate) fn prepare_playlist_import(
+    app: &tauri::AppHandle,
+    source: &str,
+) -> Result<crate::core::playlist_service::PreparedPlaylist, String> {
+    let parsed = parse_playlist_source_inner(app, source)?;
+    let name = Path::new(source)
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("Imported Playlist")
+        .to_string();
+    Ok(crate::core::playlist_service::PreparedPlaylist {
+        name,
+        entries: parsed.entries.into_iter().map(|entry| crate::core::playlist_service::PreparedPlaylistEntry {
+            path: entry.path,
+            title: entry.title,
+            artwork_ref: entry.icon,
+            added_at: crate::store::media_db::now_millis(),
+        }).collect(),
+    })
+}
+
+#[cfg(test)]
+mod playlist_source_tests {
+    use super::{
+        is_live_hls_playlist, is_playlist_source, parse_m3u_playlist, ParsedPlaylistMetadata,
+        PlaylistBase,
+    };
+    use std::path::Path;
+
+    #[test]
+    fn parses_local_entries_titles_icons_and_relative_paths() {
+        let parsed = parse_m3u_playlist(
+            "\u{feff}#EXTM3U\n#EXTINF:-1 tvg-logo=\"logos/news.png\",News, HD\nchannels/news.ts\n#EXTINF:-1,Absolute\n/exports/movie.mkv\n",
+            &PlaylistBase::Local(Path::new("/media/lists")),
+        );
+
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].path, "/media/lists/channels/news.ts");
+        assert_eq!(parsed.entries[0].title.as_deref(), Some("News, HD"));
+        assert_eq!(
+            parsed.entries[0].icon.as_deref(),
+            Some("/media/lists/logos/news.png")
+        );
+        assert_eq!(parsed.entries[1].path, "/exports/movie.mkv");
+        assert_eq!(parsed.entries[1].title.as_deref(), Some("Absolute"));
+        assert!(!parsed.metadata.has_hls_tags);
+    }
+
+    #[test]
+    fn resolves_remote_entries_and_icons_against_playlist_url() {
+        let base = url::Url::parse("https://media.example/lists/main.m3u").unwrap();
+        let parsed = parse_m3u_playlist(
+            "#EXTM3U\n#EXTINF:-1 tvg-logo=\"../art/channel.png\",Channel\n../streams/channel.m3u8\n",
+            &PlaylistBase::Remote(base),
+        );
+
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(
+            parsed.entries[0].path,
+            "https://media.example/streams/channel.m3u8"
+        );
+        assert_eq!(
+            parsed.entries[0].icon.as_deref(),
+            Some("https://media.example/art/channel.png")
+        );
+    }
+
+    #[test]
+    fn characterizes_live_hls_metadata() {
+        let parsed = parse_m3u_playlist(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:10\nsegment-10.ts\n",
+            &PlaylistBase::Remote(
+                url::Url::parse("https://media.example/live/index.m3u8").unwrap(),
+            ),
+        );
+
+        assert!(parsed.metadata.has_hls_tags);
+        assert!(!parsed.metadata.has_end_list);
+        assert_eq!(parsed.metadata.playlist_type, None);
+        assert_eq!(parsed.metadata.target_duration, Some(6.0));
+        assert_eq!(
+            parsed.entries[0].path,
+            "https://media.example/live/segment-10.ts"
+        );
+    }
+
+    #[test]
+    fn characterizes_vod_hls_metadata() {
+        let parsed = parse_m3u_playlist(
+            "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-TARGETDURATION:8\nsegment.ts\n#EXT-X-ENDLIST\n",
+            &PlaylistBase::Remote(
+                url::Url::parse("https://media.example/vod/index.m3u8").unwrap(),
+            ),
+        );
+
+        assert!(parsed.metadata.has_hls_tags);
+        assert!(parsed.metadata.has_end_list);
+        assert_eq!(parsed.metadata.playlist_type.as_deref(), Some("VOD"));
+        assert_eq!(parsed.metadata.target_duration, Some(8.0));
+    }
+
+    #[test]
+    fn recognizes_local_and_remote_playlist_sources() {
+        assert!(is_playlist_source("/media/channels.M3U"));
+        assert!(is_playlist_source("https://media.example/live/list.m3u8?token=abc"));
+        assert!(!is_playlist_source("https://media.example/video.mp4"));
+    }
+
+    #[test]
+    fn classifies_hls_live_and_vod_from_core_metadata() {
+        assert!(is_live_hls_playlist(&ParsedPlaylistMetadata {
+            has_end_list: false,
+            playlist_type: None,
+            target_duration: Some(6.0),
+            has_hls_tags: true,
+        }));
+        assert!(!is_live_hls_playlist(&ParsedPlaylistMetadata {
+            has_end_list: true,
+            playlist_type: None,
+            target_duration: Some(6.0),
+            has_hls_tags: true,
+        }));
+        assert!(!is_live_hls_playlist(&ParsedPlaylistMetadata {
+            has_end_list: false,
+            playlist_type: Some("VOD".to_string()),
+            target_duration: Some(6.0),
+            has_hls_tags: true,
+        }));
+    }
+
+    #[test]
+    fn validates_mpv_ipc_commands_and_options_strictly() {
+        use super::{validate_mpv_ipc_command, validate_mpv_ipc_option, validate_remote_playlist_url};
+
+        assert!(validate_mpv_ipc_command(&["set", "video-zoom", "0.5"]).is_ok());
+        assert!(validate_mpv_ipc_command(&["set", "video-aspect-override", "no"]).is_ok());
+        assert!(validate_mpv_ipc_command(&["set", "loop-file", "inf"]).is_ok());
+        assert!(validate_mpv_ipc_command(&["af", "remove", "@nira_audio_effects"]).is_ok());
+        assert!(validate_mpv_ipc_command(&[
+            "af",
+            "add",
+            "@nira_audio_effects:lavfi=[dynaudnorm=f=150:g=15:p=0.95:m=4.0,bass=g=3.6]"
+        ]).is_ok());
+        assert!(validate_mpv_ipc_command(&["audio-add", "/tmp/a.mka", "select"]).is_ok());
+        assert!(validate_mpv_ipc_command(&["sub-add", "/tmp/a.srt", "auto", "English"]).is_ok());
+
+        assert!(validate_mpv_ipc_command(&["run", "/bin/sh", "-c", "id"]).is_err());
+        assert!(validate_mpv_ipc_command(&["subprocess", "id"]).is_err());
+        assert!(validate_mpv_ipc_command(&["load-script", "/tmp/evil.lua"]).is_err());
+        assert!(validate_mpv_ipc_command(&["set", "http-header-fields", "X-Test: 1"]).is_err());
+        assert!(validate_mpv_ipc_command(&["af", "add", "@other:lavfi=[anull];/bin/sh"]).is_err());
+        assert!(validate_mpv_ipc_command(&["sub-add", "/tmp/a.srt\0evil", "select"]).is_err());
+
+        assert!(validate_mpv_ipc_option("sub-font", "Inter").is_ok());
+        assert!(validate_mpv_ipc_option("sub-pos", "90").is_ok());
+        assert!(validate_mpv_ipc_option("sid", "auto").is_ok());
+        assert!(validate_mpv_ipc_option("image-display-duration", "inf").is_ok());
+        assert!(validate_mpv_ipc_option("log-file", "/tmp/evil.log").is_err());
+        assert!(validate_mpv_ipc_option("http-header-fields", "Authorization: x").is_err());
+        assert!(validate_mpv_ipc_option("sub-font", "Inter\nfoo").is_err());
+
+        assert!(validate_remote_playlist_url(&url::Url::parse("https://media.example/list.m3u").unwrap()).is_ok());
+        assert!(validate_remote_playlist_url(&url::Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()).is_err());
+        assert!(validate_remote_playlist_url(&url::Url::parse("https://user:pass@media.example/list.m3u").unwrap()).is_err());
+    }
+}
+
+fn validate_remote_playlist_url(url: &url::Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Playlist URL must use HTTP or HTTPS".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Playlist URL cannot contain embedded credentials".to_string());
+    }
+    let host = url
+        .host_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| "Playlist URL must include a host".to_string())?;
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    if clean_host == "169.254.169.254"
+        || clean_host.eq_ignore_ascii_case("metadata.google.internal")
+        || clean_host.eq_ignore_ascii_case("metadata.goog")
+    {
+        return Err("Playlist URL host is blocked".to_string());
+    }
+    Ok(())
+}
+
+fn read_bounded_blocking_text(
+    response: reqwest::blocking::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    use std::io::Read;
+
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("{label} exceeded maximum size of {max_bytes} bytes"));
+        }
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > max_bytes {
+        return Err(format!("{label} exceeded maximum size of {max_bytes} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{label} is not valid UTF-8"))
+}

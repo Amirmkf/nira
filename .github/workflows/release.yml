@@ -1,0 +1,399 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v0.3.0)"
+        required: true
+        type: string
+      ref:
+        description: "Branch, tag or commit to build (default: the selected branch)"
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Create the release as a draft"
+        required: true
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark the release as a pre-release"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate Release Input
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Validate tag and version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "$INPUT_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "Release tag must look like v1.2.3, got '$INPUT_TAG'" >&2
+            exit 1
+          fi
+          VERSION="${INPUT_TAG#v}"
+          PACKAGE_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "::warning::Release tag '$INPUT_TAG' does not match package.json version '$PACKAGE_VERSION'; the bundles will report version $PACKAGE_VERSION."
+          fi
+
+  macos-release:
+    name: Build macOS DMG (${{ matrix.runner_label }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            runner_label: macos-15
+            arch: arm64
+            deployment_target: "13.0"
+          - runner: macos-15-intel
+            runner_label: macos-15-intel
+            arch: x64
+            deployment_target: "13.0"
+    steps:
+      - name: Validate signing configuration
+        run: |
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is required for updater signatures" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build Nira App (shared steps)
+        uses: ./.github/actions/release-build-macos
+        with:
+          arch: ${{ matrix.arch }}
+          deployment_target: ${{ matrix.deployment_target }}
+          github_token: ${{ github.token }}
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          node ./scripts/package_release_assets.mjs \
+            --platform darwin \
+            --arch "${{ matrix.arch }}" \
+            --label "$TAG" \
+            --out-dir release
+          pnpm tauri signer sign "release/Nira-${TAG}-macOS-${{ matrix.arch }}.app.tar.gz"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-release-${{ inputs.tag }}-${{ matrix.arch }}
+          path: release/*
+          compression-level: 0
+
+  windows-release:
+    name: Build Windows Packages (${{ matrix.package_arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            package_arch: x64
+          - runner: windows-11-arm
+            package_arch: arm64
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    steps:
+      - name: Validate signing configuration
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "TAURI_SIGNING_PRIVATE_KEY is required for updater signatures"
+          }
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build Nira Windows bundle (shared steps)
+        uses: ./.github/actions/release-build-windows
+        with:
+          arch: ${{ matrix.package_arch }}
+          github_token: ${{ github.token }}
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $arch = "${{ matrix.package_arch }}"
+          node ./scripts/package_windows_portable.mjs `
+            --no-target `
+            --profile release `
+            --out-dir release `
+            --label $tag `
+            --arch $arch `
+            --include-nsis `
+            --strict-nsis
+          pnpm tauri signer sign "release/Nira-$tag-Windows-$arch-setup.exe"
+          pnpm tauri signer sign "release/Nira-$tag-Windows-$arch-portable.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-release-${{ inputs.tag }}-windows-${{ matrix.package_arch }}
+          path: release/*
+          compression-level: 0
+
+  linux-release:
+    name: Build Linux Wayland Bundles (${{ matrix.package_arch }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            package_arch: x64
+          - runner: ubuntu-24.04-arm
+            package_arch: arm64
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+    steps:
+      - name: Validate signing configuration
+        run: |
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            echo "TAURI_SIGNING_PRIVATE_KEY is required for updater signatures" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build Nira Linux bundles (shared steps)
+        uses: ./.github/actions/release-build-linux
+        with:
+          github_token: ${{ github.token }}
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          node ./scripts/package_release_assets.mjs \
+            --platform linux \
+            --arch "${{ matrix.package_arch }}" \
+            --label "$TAG" \
+            --out-dir release
+          pnpm tauri signer sign "release/Nira-${TAG}-Linux-${{ matrix.package_arch }}-wayland.deb"
+          pnpm tauri signer sign "release/Nira-${TAG}-Linux-${{ matrix.package_arch }}-wayland.AppImage"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-release-${{ inputs.tag }}-linux-${{ matrix.package_arch }}-wayland
+          path: release/*
+          compression-level: 0
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    needs:
+      - validate
+      - macos-release
+      - windows-release
+      - linux-release
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nira-release-${{ inputs.tag }}-*
+          merge-multiple: true
+          path: release
+
+      - name: Generate updater latest.json
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          VERSION="${TAG#v}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          PUB_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          MAC_ARM_FILE="Nira-${TAG}-macOS-arm64.app.tar.gz"
+          MAC_X64_FILE="Nira-${TAG}-macOS-x64.app.tar.gz"
+          WIN_X64_FILE="Nira-${TAG}-Windows-x64-setup.exe"
+          WIN_ARM_FILE="Nira-${TAG}-Windows-arm64-setup.exe"
+          LINUX_X64_FILE="Nira-${TAG}-Linux-x64-wayland.deb"
+          LINUX_ARM_FILE="Nira-${TAG}-Linux-arm64-wayland.deb"
+
+          NOTES=""
+          if [ -f RELEASE_NOTES.md ]; then
+            NOTES="$(awk -v prefix="## [${VERSION}] - " '
+              index($0, prefix) == 1 {
+                capture = 1
+                print
+                next
+              }
+              capture && /^## \[/ {
+                exit
+              }
+              capture {
+                print
+              }
+            ' RELEASE_NOTES.md)"
+          fi
+          if [ -z "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ]; then
+            NOTES="Release ${TAG}"
+          fi
+
+          for sig in \
+            "release/${MAC_ARM_FILE}.sig" \
+            "release/${MAC_X64_FILE}.sig" \
+            "release/${WIN_X64_FILE}.sig" \
+            "release/${WIN_ARM_FILE}.sig" \
+            "release/${LINUX_X64_FILE}.sig" \
+            "release/${LINUX_ARM_FILE}.sig"; do
+            if [ ! -f "$sig" ]; then
+              echo "Missing signature file: $sig" >&2
+              exit 1
+            fi
+          done
+
+          jq -n \
+            --arg version "$VERSION" \
+            --arg notes "$NOTES" \
+            --arg pub_date "$PUB_DATE" \
+            --arg mac_arm_url "${BASE_URL}/${MAC_ARM_FILE}" \
+            --arg mac_x64_url "${BASE_URL}/${MAC_X64_FILE}" \
+            --arg win_x64_url "${BASE_URL}/${WIN_X64_FILE}" \
+            --arg win_arm_url "${BASE_URL}/${WIN_ARM_FILE}" \
+            --arg linux_x64_url "${BASE_URL}/${LINUX_X64_FILE}" \
+            --arg linux_arm_url "${BASE_URL}/${LINUX_ARM_FILE}" \
+            --rawfile mac_arm_sig "release/${MAC_ARM_FILE}.sig" \
+            --rawfile mac_x64_sig "release/${MAC_X64_FILE}.sig" \
+            --rawfile win_x64_sig "release/${WIN_X64_FILE}.sig" \
+            --rawfile win_arm_sig "release/${WIN_ARM_FILE}.sig" \
+            --rawfile linux_x64_sig "release/${LINUX_X64_FILE}.sig" \
+            --rawfile linux_arm_sig "release/${LINUX_ARM_FILE}.sig" \
+            '{
+              version: $version,
+              notes: $notes,
+              pub_date: $pub_date,
+              platforms: {
+                "darwin-aarch64": { signature: $mac_arm_sig, url: $mac_arm_url },
+                "darwin-x86_64": { signature: $mac_x64_sig, url: $mac_x64_url },
+                "windows-x86_64": { signature: $win_x64_sig, url: $win_x64_url },
+                "windows-aarch64": { signature: $win_arm_sig, url: $win_arm_url },
+                "linux-x86_64": { signature: $linux_x64_sig, url: $linux_x64_url },
+                "linux-aarch64": { signature: $linux_arm_sig, url: $linux_arm_url }
+              }
+            }' > release/latest.json
+
+      - name: Generate release body
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag }}"
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          MAC_ARM_DMG="Nira-${TAG}-macOS-arm64.dmg"
+          MAC_X64_DMG="Nira-${TAG}-macOS-x64.dmg"
+          WIN_X64_SETUP="Nira-${TAG}-Windows-x64-setup.exe"
+          WIN_X64_PORTABLE="Nira-${TAG}-Windows-x64-portable.zip"
+          WIN_ARM_SETUP="Nira-${TAG}-Windows-arm64-setup.exe"
+          WIN_ARM_PORTABLE="Nira-${TAG}-Windows-arm64-portable.zip"
+          LINUX_X64_DEB="Nira-${TAG}-Linux-x64-wayland.deb"
+          LINUX_X64_APPIMAGE="Nira-${TAG}-Linux-x64-wayland.AppImage"
+          LINUX_ARM_DEB="Nira-${TAG}-Linux-arm64-wayland.deb"
+          LINUX_ARM_APPIMAGE="Nira-${TAG}-Linux-arm64-wayland.AppImage"
+
+          : > release/RELEASE_BODY.md
+
+          if [ -f RELEASE_NOTES.md ]; then
+            cat RELEASE_NOTES.md >> release/RELEASE_BODY.md
+            printf "\n\n---\n\n" >> release/RELEASE_BODY.md
+          fi
+
+          {
+            echo "# Downloads"
+            echo
+            echo "Choose your platform and download directly:"
+            echo
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| macOS (Apple silicon) | [\`${MAC_ARM_DMG}\`](${BASE_URL}/${MAC_ARM_DMG}) |"
+            echo "| macOS (Intel) | [\`${MAC_X64_DMG}\`](${BASE_URL}/${MAC_X64_DMG}) |"
+            echo "| Windows (x64, Installer) | [\`${WIN_X64_SETUP}\`](${BASE_URL}/${WIN_X64_SETUP}) |"
+            echo "| Windows (arm64, Installer) | [\`${WIN_ARM_SETUP}\`](${BASE_URL}/${WIN_ARM_SETUP}) |"
+            echo "| Linux (x64, Wayland, DEB) | [\`${LINUX_X64_DEB}\`](${BASE_URL}/${LINUX_X64_DEB}) |"
+            echo "| Linux (arm64, Wayland, DEB) | [\`${LINUX_ARM_DEB}\`](${BASE_URL}/${LINUX_ARM_DEB}) |"
+            echo
+            echo "## Experimental Downloads"
+            echo
+            echo "> Windows Portable and Linux AppImage are currently experimental."
+            echo
+            echo "| Platform | Download |"
+            echo "| --- | --- |"
+            echo "| Windows (x64, Portable) | [\`${WIN_X64_PORTABLE}\`](${BASE_URL}/${WIN_X64_PORTABLE}) |"
+            echo "| Windows (arm64, Portable) | [\`${WIN_ARM_PORTABLE}\`](${BASE_URL}/${WIN_ARM_PORTABLE}) |"
+            echo "| Linux (x64, Wayland) | [\`${LINUX_X64_APPIMAGE}\`](${BASE_URL}/${LINUX_X64_APPIMAGE}) |"
+            echo "| Linux (arm64, Wayland) | [\`${LINUX_ARM_APPIMAGE}\`](${BASE_URL}/${LINUX_ARM_APPIMAGE}) |"
+          } >> release/RELEASE_BODY.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: ${{ inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: ${{ inputs.draft }}
+          prerelease: ${{ inputs.prerelease }}
+          files: |
+            release/*.dmg
+            release/*.app.tar.gz
+            release/*.exe
+            release/*.zip
+            release/*.deb
+            release/*.AppImage
+            release/*.sig
+            release/*.sha256
+            release/latest.json
+          body_path: release/RELEASE_BODY.md

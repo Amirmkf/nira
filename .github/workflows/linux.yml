@@ -1,0 +1,73 @@
+name: Manual Build - Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Architecture to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - x64
+          - arm64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-manual-${{ github.ref }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Plan Linux Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          INPUT_ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          ALL='[{"arch":"x64","runner":"ubuntu-24.04"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]'
+          MATRIX="$(jq -cn --argjson all "$ALL" --arg arch "$INPUT_ARCH" '
+            if $arch == "all" then $all else [$all[] | select(.arch == $arch)] end
+          ')"
+          printf 'matrix=%s\n' "$MATRIX" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Linux Wayland Bundles (${{ matrix.arch }})
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Build Nira Linux bundles (shared steps)
+        uses: ./.github/actions/release-build-linux
+        with:
+          github_token: ${{ github.token }}
+
+      - name: Prepare build artifacts
+        run: |
+          set -euo pipefail
+          LABEL="manual-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:7}"
+          node ./scripts/package_release_assets.mjs \
+            --platform linux \
+            --arch "${{ matrix.arch }}" \
+            --label "$LABEL" \
+            --out-dir release
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nira-manual-linux-${{ matrix.arch }}-wayland-${{ github.run_number }}
+          path: release/*
+          compression-level: 0

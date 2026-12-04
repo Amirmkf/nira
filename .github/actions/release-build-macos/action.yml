@@ -1,0 +1,71 @@
+name: "Build Nira macOS Bundle"
+description: "Shared macOS build steps for CI and release workflows"
+
+inputs:
+  arch:
+    description: "Target architecture for runtime libs"
+    required: true
+  deployment_target:
+    description: "MACOSX_DEPLOYMENT_TARGET value"
+    required: true
+  github_token:
+    description: "GitHub token for release API requests"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Show active Xcode
+      shell: bash
+      run: xcodebuild -version
+
+    - name: Setup Node.js and pnpm
+      uses: ./.github/actions/setup-node-pnpm
+
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Add Rust target for x64 cross build
+      if: ${{ inputs.arch == 'x64' && runner.arch != 'X64' }}
+      shell: bash
+      run: rustup target add x86_64-apple-darwin
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: src-tauri -> target
+        key: macos-${{ inputs.arch }}
+
+    - name: Install upstream mpv & FFmpeg (Homebrew)
+      if: ${{ env.MPV_LOCAL_BUNDLE_DIR == '' && env.MPV_RELEASE_ASSET_URL == '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        brew install mpv ffmpeg pkg-config
+
+    - name: Prepare runtime libs
+      shell: bash
+      env:
+        MPV_TARGET_ARCH: ${{ inputs.arch }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+      run: pnpm setup:libs
+
+    - name: Build Nira App
+      shell: bash
+      env:
+        MACOSX_DEPLOYMENT_TARGET: ${{ inputs.deployment_target }}
+      run: |
+        set -euo pipefail
+        HOST_ARCH="$(uname -m)"
+        if [ "${{ inputs.arch }}" = "x64" ] && [ "$HOST_ARCH" != "x86_64" ]; then
+          MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles app
+          ./scripts/bundle_runtime_libs_macos.sh ./src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Nira.app
+          ./scripts/bundle_dmg_macos.sh ./src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Nira.app
+
+          mkdir -p src-tauri/target/release/bundle
+          rm -rf src-tauri/target/release/bundle/macos src-tauri/target/release/bundle/dmg
+          cp -R src-tauri/target/x86_64-apple-darwin/release/bundle/macos src-tauri/target/release/bundle/macos
+          cp -R src-tauri/target/x86_64-apple-darwin/release/bundle/dmg src-tauri/target/release/bundle/dmg
+        else
+          pnpm bundle:mac:release
+        fi

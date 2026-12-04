@@ -1,0 +1,42 @@
+name: "Build Nira Windows NSIS"
+description: "Shared Windows release build steps"
+
+inputs:
+  arch:
+    description: "Target architecture (x64 or arm64). Drives MPV runtime selection and cache scope."
+    required: false
+    default: "x64"
+  github_token:
+    description: "GitHub token for release API requests"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup MSVC Developer Environment
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: ${{ inputs.arch == 'arm64' && 'arm64' || 'amd64' }}
+
+    - name: Setup Node.js and pnpm
+      uses: ./.github/actions/setup-node-pnpm
+
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Rust build
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: src-tauri -> target
+        key: windows-${{ inputs.arch }}
+
+    - name: Prepare runtime libs
+      shell: pwsh
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        MPV_TARGET_ARCH: ${{ inputs.arch }}
+      run: pnpm setup:libs:win -- --arch ${{ inputs.arch }}
+
+    - name: Build Windows NSIS bundle
+      shell: pwsh
+      run: pnpm bundle:win:release

@@ -1,0 +1,947 @@
+use super::state::PlaybackSnapshot;
+use crate::protocol::{
+    CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto,
+    PlaybackCommandDto,
+};
+use crate::{mpv_command_checked, AppState};
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+const COMMAND_RESULT_CACHE_CAPACITY: usize = 256;
+const SNAPSHOT_UPDATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The receiver currently authoritative for playback controls. This stays inside Core so clients
+/// keep sending the same `PlaybackCommandDto` regardless of whether output is local or remote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PlaybackOutputTarget {
+    LocalMpv,
+    Cast { session_id: String },
+}
+
+impl PlaybackOutputTarget {
+    fn from_cast_snapshot(snapshot: &CastSnapshotDto) -> Self {
+        let Some(session_id) = snapshot.session_id.as_ref() else {
+            return Self::LocalMpv;
+        };
+        if matches!(
+            snapshot.phase,
+            CastPhaseDto::Playing
+                | CastPhaseDto::Paused
+                | CastPhaseDto::Buffering
+                | CastPhaseDto::Stopped
+        ) {
+            return Self::Cast {
+                session_id: session_id.clone(),
+            };
+        }
+        Self::LocalMpv
+    }
+}
+
+pub(crate) struct PlaybackService {
+    sender: mpsc::Sender<QueuedCommand>,
+    recent_results: Mutex<VecDeque<CachedCommandResult>>,
+    local_presentation_before_cast: Mutex<Option<LocalPlaybackPresentation>>,
+    commands_in_flight: super::playback_loading::CommandResultFlights,
+}
+
+struct QueuedCommand {
+    command: PlaybackCommandDto,
+    response: mpsc::SyncSender<Result<(), CoreErrorDto>>,
+}
+
+struct CachedCommandResult {
+    client_id: String,
+    command_id: String,
+    result: Result<CommandResultDto, CoreErrorDto>,
+}
+
+#[derive(Clone, Copy)]
+struct LocalPlaybackPresentation {
+    volume: f64,
+    muted: bool,
+}
+
+impl PlaybackService {
+    pub(crate) fn new(mpv_player: Arc<Mutex<crate::mpv::MpvHandle>>) -> Self {
+        let (sender, receiver) = mpsc::channel::<QueuedCommand>();
+        std::thread::Builder::new()
+            .name("nira-playback-command-queue".to_string())
+            .spawn(move || {
+                while let Ok(queued) = receiver.recv() {
+                    let result = mpv_player
+                        .lock()
+                        .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })
+                        .and_then(|mpv| execute_command(&mpv, queued.command));
+                    let _ = queued.response.send(result);
+                }
+            })
+            .expect("failed to start playback command queue");
+        Self {
+            sender,
+            recent_results: Mutex::new(VecDeque::with_capacity(COMMAND_RESULT_CACHE_CAPACITY)),
+            local_presentation_before_cast: Mutex::new(None),
+            commands_in_flight: Default::default(),
+        }
+    }
+
+    pub(crate) fn is_navigation_command(command: &PlaybackCommandDto) -> bool {
+        matches!(
+            command,
+            PlaybackCommandDto::Previous
+                | PlaybackCommandDto::Next
+                | PlaybackCommandDto::PlaySource { .. }
+        )
+    }
+
+    /// Resolves the active output without exposing protocol details to Tauri or WebSocket clients.
+    /// A receiver becomes authoritative only after its load completed; connecting and loading keep
+    /// local mpv active so a failed handoff cannot interrupt local playback.
+    pub(crate) fn current_output_target(state: &AppState) -> PlaybackOutputTarget {
+        PlaybackOutputTarget::from_cast_snapshot(&state.casting_service.current_snapshot())
+    }
+
+    /// The remote receiver is only made authoritative after it accepted the media. Keep this
+    /// synchronous with the existing mpv command queue so a successful handoff cannot leave
+    /// both outputs playing.
+    pub(crate) fn pause_local_for_cast_handoff(&self) -> Result<(), CoreErrorDto> {
+        self.execute_local_queued(PlaybackCommandDto::SetPaused { paused: true })
+    }
+
+    /// A finished cast leaves the original local source loaded but paused. Restore it to the
+    /// last receiver-confirmed position without routing the commands back to the cast session.
+    pub(crate) fn restore_local_after_cast(&self, position: f64) -> Result<(), CoreErrorDto> {
+        self.execute_local_queued(PlaybackCommandDto::SeekAbsolute { position })?;
+        self.execute_local_queued(PlaybackCommandDto::SetPaused { paused: true })
+    }
+
+    /// Replaces the presentation portion of the shared playback snapshot while a receiver owns
+    /// output. The loaded source and local mpv settings remain available for restoration.
+    pub(crate) fn activate_cast_output(
+        &self,
+        state: &AppState,
+    ) -> Option<crate::protocol::PlaybackSnapshotDto> {
+        let local_snapshot = state.playback_state.current();
+        if let Ok(mut presentation) = self.local_presentation_before_cast.lock() {
+            // Overwrite unconditionally: a previous cast that ended via error or failed disconnect
+            // may have left a stale entry, and this activation's local values are the fresh truth.
+            *presentation = Some(LocalPlaybackPresentation {
+                volume: local_snapshot.volume,
+                muted: local_snapshot.muted,
+            });
+        }
+        self.sync_cast_output(state)
+    }
+
+    pub(crate) fn sync_cast_output(
+        &self,
+        state: &AppState,
+    ) -> Option<crate::protocol::PlaybackSnapshotDto> {
+        let (cast, position) = state.casting_service.current_snapshot_with_position();
+        if !matches!(PlaybackOutputTarget::from_cast_snapshot(&cast), PlaybackOutputTarget::Cast { .. }) {
+            return None;
+        }
+        Some(state.playback_state.update(|snapshot| {
+            Self::apply_cast_presentation(snapshot, &cast, position, false);
+        }))
+    }
+
+    pub(crate) fn apply_cast_presentation(
+        snapshot: &mut PlaybackSnapshot,
+        cast: &CastSnapshotDto,
+        position: Option<f64>,
+        new_media: bool,
+    ) {
+        snapshot.is_playing = matches!(cast.phase, CastPhaseDto::Playing);
+        snapshot.is_buffering = matches!(cast.phase, CastPhaseDto::Buffering);
+        snapshot.download_speed_bps = 0.0;
+        // Without a receiver duration, the last known duration belongs only to the current media.
+        if cast.duration > 0.0 {
+            snapshot.duration = cast.duration;
+        } else if new_media {
+            snapshot.duration = 0.0;
+        }
+        let position = Self::cast_timeline_position(cast, position).or(new_media.then_some(0.0));
+        if let Some(position) = position {
+            snapshot.position = position.max(0.0);
+            snapshot.buffered_position = snapshot.position;
+        }
+        if cast.volume.is_finite() {
+            snapshot.volume = cast.volume.clamp(0.0, 100.0);
+        }
+        snapshot.muted = cast.muted;
+    }
+
+    pub(crate) fn cast_timeline_position(cast: &CastSnapshotDto, position: Option<f64>) -> Option<f64> {
+        // Some receivers clear the position at STOPPED while retaining the duration.
+        position.filter(|position| cast.phase != CastPhaseDto::Stopped || *position > 0.0)
+    }
+
+    pub(crate) fn finish_cast_output(
+        &self,
+        state: &AppState,
+        position: f64,
+    ) -> crate::protocol::PlaybackSnapshotDto {
+        let local_presentation = self
+            .local_presentation_before_cast
+            .lock()
+            .ok()
+            .and_then(|mut presentation| presentation.take());
+        state.playback_state.update(|snapshot| {
+            snapshot.position = position.max(0.0);
+            snapshot.buffered_position = snapshot.position;
+            snapshot.is_playing = false;
+            snapshot.is_buffering = false;
+            snapshot.download_speed_bps = 0.0;
+            if let Some(local_presentation) = local_presentation {
+                snapshot.volume = local_presentation.volume;
+                snapshot.muted = local_presentation.muted;
+            }
+        })
+    }
+
+    fn execute_local_queued(&self, command: PlaybackCommandDto) -> Result<(), CoreErrorDto> {
+        let (response_sender, response_receiver) = mpsc::sync_channel(1);
+        self.sender
+            .send(QueuedCommand {
+                command,
+                response: response_sender,
+            })
+            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?;
+        response_receiver
+            .recv()
+            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        app: &tauri::AppHandle,
+        state: &AppState,
+        envelope: CommandEnvelopeDto,
+    ) -> Result<CommandResultDto, CoreErrorDto> {
+        self.commands_in_flight.run(&envelope.client_id, &envelope.command_id,
+            self.execute_once(app, state, envelope.clone())).await
+    }
+
+    async fn execute_once(
+        &self,
+        app: &tauri::AppHandle,
+        state: &AppState,
+        envelope: CommandEnvelopeDto,
+    ) -> Result<CommandResultDto, CoreErrorDto> {
+        if envelope.command_id.trim().is_empty() || envelope.client_id.trim().is_empty() {
+            return Err(CoreErrorDto::InvalidCommand { message: "commandId and clientId are required".into() });
+        }
+        if Self::is_navigation_command(&envelope.command) {
+            return Err(CoreErrorDto::InvalidCommand {
+                message: "navigation commands must be dispatched through the navigation service".into(),
+            });
+        }
+        if let Some(result) = self.cached_result(&envelope.client_id, &envelope.command_id) {
+            return result;
+        }
+        let stop_generation = if matches!(&envelope.command, PlaybackCommandDto::Stop) {
+            let (generation, cancelled) = state.playback_load_coordinator.cancel();
+            state.playback_load_coordinator.execute_if_current(generation, || {
+                crate::commands::playback::publish_source_load_cancelled(app, cancelled);
+                crate::commands::playback::publish_source_load_state(app, state, false, None, None);
+            });
+            Some(generation)
+        } else {
+            None
+        };
+        let _admission_lock = state.playback_command_lock.lock().await;
+        if let Some(result) = self.cached_result(&envelope.client_id, &envelope.command_id) {
+            return result;
+        }
+        if stop_generation.is_some_and(|generation| state.playback_load_coordinator.current() != generation) {
+            let result = Ok(CommandResultDto {
+                command_id: envelope.command_id.clone(),
+                applied_snapshot_revision: state.playback_state.current().revision,
+            });
+            self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
+            return result;
+        }
+
+        let output_target = Self::current_output_target(state);
+        if matches!(output_target, PlaybackOutputTarget::Cast { .. }) {
+            validate_playback_session(
+                &envelope.command,
+                envelope.playback_session_id.as_deref(),
+                state
+                    .playback_state
+                    .current()
+                    .playback_session_id
+                    .as_deref(),
+            )?;
+            let result = self.execute_cast_command(state, &envelope);
+            let result = result.await;
+            self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
+            return result;
+        }
+
+        validate_playback_session(
+            &envelope.command,
+            envelope.playback_session_id.as_deref(),
+            state
+                .playback_state
+                .current()
+                .playback_session_id
+                .as_deref(),
+        )?;
+        validate_track_selection(&envelope.command, &state.playback_state.current())?;
+
+        let command = envelope.command.clone();
+        let selection_snapshot = state.playback_state.current();
+        let selection = super::track_selection::selection_command(&command);
+        if let (Some((kind, _)), Some(key)) = (selection, selection_snapshot.playback_key.as_deref()) {
+            state.track_selection.cancel_restore(key, kind);
+        }
+        let (response_sender, response_receiver) = mpsc::sync_channel(1);
+        self.sender
+            .send(QueuedCommand { command: envelope.command, response: response_sender })
+            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?;
+        let applied = response_receiver
+            .recv()
+            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?;
+        if applied.is_ok() {
+            if let Some((kind, track_id)) = selection {
+                let external_path = selection_snapshot.tracks.iter()
+                    .find(|track| track.track_type == kind.mpv_type() && track.id == track_id)
+                    .and_then(|track| track.external_filename.as_deref());
+                let saved = external_path.map(|url| state.track_selection.external_source(
+                    selection_snapshot.playback_key.as_deref().unwrap_or(""), kind, url,
+                )).transpose().and_then(|source| crate::store::track_preferences::save(
+                    app, &selection_snapshot, kind, track_id, source.as_deref(),
+                ));
+                if let Err(error) = saved {
+                    log::warn!("failed to save track selection: {error}");
+                }
+            }
+        }
+        let result = applied.and_then(|()| {
+                if matches!(&command, PlaybackCommandDto::Stop) {
+                    if let Some(generation) = stop_generation {
+                        state.playback_load_coordinator.execute_if_current(generation, || {
+                            let snapshot = state.playback_state.update(|snapshot| {
+                                snapshot.is_playing = false;
+                                snapshot.is_buffering = false;
+                                snapshot.download_speed_bps = 0.0;
+                            });
+                            crate::commands::playback::emit_playback_snapshot(app, &snapshot);
+                        });
+                    }
+                    return Ok(CommandResultDto {
+                        command_id: envelope.command_id.clone(),
+                        applied_snapshot_revision: state.playback_state.current().revision,
+                    });
+                }
+                let observed_snapshot = state.playback_state.current();
+                if command_is_already_reflected(&command, &observed_snapshot) {
+                    return Ok(CommandResultDto {
+                        command_id: envelope.command_id.clone(),
+                        applied_snapshot_revision: observed_snapshot.revision,
+                    });
+                }
+                let snapshot = state
+                    .playback_state
+                    .wait_for_revision_after(observed_snapshot.revision, SNAPSHOT_UPDATE_TIMEOUT)
+                    .ok_or_else(|| CoreErrorDto::ExecutionFailed {
+                        message: "timed out waiting for mpv playback state update".into(),
+                    })?;
+                Ok(CommandResultDto {
+                    command_id: envelope.command_id.clone(),
+                    applied_snapshot_revision: snapshot.revision,
+                })
+            });
+        self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
+        result
+    }
+
+    async fn execute_cast_command(
+        &self,
+        state: &AppState,
+        envelope: &CommandEnvelopeDto,
+    ) -> Result<CommandResultDto, CoreErrorDto> {
+        use crate::casting::CastProtocolCommand;
+
+        if matches!(&envelope.command, PlaybackCommandDto::Stop) {
+            return self.stop_cast_output(state, &envelope.command_id).await;
+        }
+        let command = match &envelope.command {
+            PlaybackCommandDto::SetPaused { paused } => {
+                if *paused {
+                    CastProtocolCommand::Pause
+                } else {
+                    CastProtocolCommand::Play
+                }
+            }
+            PlaybackCommandDto::SeekAbsolute { position } => {
+                if !position.is_finite() || *position < 0.0 {
+                    return Err(CoreErrorDto::InvalidCommand {
+                        message: "seek position must be a non-negative finite number".into(),
+                    });
+                }
+                CastProtocolCommand::SeekAbsolute { position: *position }
+            }
+            PlaybackCommandDto::SeekRelative { seconds } => {
+                if !seconds.is_finite() || !(-600.0..=600.0).contains(seconds) {
+                    return Err(CoreErrorDto::InvalidCommand {
+                        message: "relative seek must be finite and within 600 seconds".into(),
+                    });
+                }
+                CastProtocolCommand::SeekRelative { seconds: *seconds }
+            }
+            PlaybackCommandDto::SetVolume { volume } => {
+                if !volume.is_finite() {
+                    return Err(CoreErrorDto::InvalidCommand {
+                        message: "volume must be finite".into(),
+                    });
+                }
+                CastProtocolCommand::SetVolume { volume: *volume }
+            }
+            PlaybackCommandDto::SetMuted { .. }
+            | PlaybackCommandDto::SetSpeed { .. }
+            | PlaybackCommandDto::SelectAudioTrack { .. }
+            | PlaybackCommandDto::SelectSubtitleTrack { .. }
+            | PlaybackCommandDto::DisableSubtitles => {
+                return Err(CoreErrorDto::InvalidCommand {
+                    message: "this control is not supported by the active cast output".into(),
+                });
+            }
+            PlaybackCommandDto::Stop
+            | PlaybackCommandDto::Previous
+            | PlaybackCommandDto::Next
+            | PlaybackCommandDto::PlaySource { .. } => unreachable!(),
+        };
+        state
+            .casting_service
+            .command(command)
+            .await
+            .map_err(casting_error)?;
+        let snapshot = self.sync_cast_output(state).ok_or_else(|| CoreErrorDto::ExecutionFailed {
+            message: "cast output ended before the command completed".to_string(),
+        })?;
+        Ok(CommandResultDto {
+            command_id: envelope.command_id.clone(),
+            applied_snapshot_revision: snapshot.revision,
+        })
+    }
+
+    async fn stop_cast_output(
+        &self,
+        state: &AppState,
+        command_id: &str,
+    ) -> Result<CommandResultDto, CoreErrorDto> {
+        use crate::casting::CastProtocolCommand;
+
+        let last_position = state.playback_state.current().position;
+        let _ = state.casting_service.refresh_status().await;
+        let (cast, position) = state.casting_service.current_snapshot_with_position();
+        let position = Self::cast_timeline_position(&cast, position).unwrap_or(last_position);
+        if let Err(error) = state.casting_service.command(CastProtocolCommand::Stop).await {
+            log::debug!("casting: remote stop from playback command failed: {}", error.message);
+        }
+        state.casting_service.disconnect().await.map_err(casting_error)?;
+        self.restore_local_after_cast(position)?;
+        let snapshot = self.finish_cast_output(state, position);
+        Ok(CommandResultDto {
+            command_id: command_id.to_string(),
+            applied_snapshot_revision: snapshot.revision,
+        })
+    }
+
+    fn cached_result(&self, client_id: &str, command_id: &str) -> Option<Result<CommandResultDto, CoreErrorDto>> {
+        self.recent_results
+            .lock()
+            .ok()?
+            .iter()
+            .find(|entry| entry.client_id == client_id && entry.command_id == command_id)
+            .map(|entry| entry.result.clone())
+    }
+
+    fn cache_result(
+        &self,
+        client_id: &str,
+        command_id: &str,
+        result: Result<CommandResultDto, CoreErrorDto>,
+    ) {
+        let Ok(mut cache) = self.recent_results.lock() else {
+            return;
+        };
+        if cache.len() == COMMAND_RESULT_CACHE_CAPACITY {
+            cache.pop_front();
+        }
+        cache.push_back(CachedCommandResult {
+            client_id: client_id.to_string(),
+            command_id: command_id.to_string(),
+            result,
+        });
+    }
+}
+
+fn command_requires_playback_session(command: &PlaybackCommandDto) -> bool {
+    matches!(
+        command,
+        PlaybackCommandDto::SeekAbsolute { .. }
+            | PlaybackCommandDto::SeekRelative { .. }
+            | PlaybackCommandDto::SelectAudioTrack { .. }
+            | PlaybackCommandDto::SelectSubtitleTrack { .. }
+            | PlaybackCommandDto::DisableSubtitles
+    )
+}
+
+fn casting_error(error: crate::protocol::CastErrorDto) -> CoreErrorDto {
+    CoreErrorDto::ExecutionFailed {
+        message: error.message,
+    }
+}
+
+fn validate_track_selection(
+    command: &PlaybackCommandDto,
+    snapshot: &crate::protocol::PlaybackSnapshotDto,
+) -> Result<(), CoreErrorDto> {
+    let (track_id, expected_type) = match command {
+        PlaybackCommandDto::SelectAudioTrack { track_id } => (*track_id, "audio"),
+        PlaybackCommandDto::SelectSubtitleTrack { track_id } => (*track_id, "sub"),
+        _ => return Ok(()),
+    };
+    if track_id <= 0 {
+        return Err(CoreErrorDto::InvalidCommand {
+            message: "trackId must be a positive integer".into(),
+        });
+    }
+    if snapshot
+        .tracks
+        .iter()
+        .any(|track| track.id == track_id && track.track_type == expected_type)
+    {
+        return Ok(());
+    }
+    Err(CoreErrorDto::InvalidCommand {
+        message: format!(
+            "{expected_type} track {track_id} is not available for the current media"
+        ),
+    })
+}
+
+fn validate_playback_session(
+    command: &PlaybackCommandDto,
+    requested_playback_session_id: Option<&str>,
+    current_playback_session_id: Option<&str>,
+) -> Result<(), CoreErrorDto> {
+    if !command_requires_playback_session(command)
+        || requested_playback_session_id == current_playback_session_id
+    {
+        return Ok(());
+    }
+
+    Err(CoreErrorDto::StalePlaybackSession {
+        message: "playback session has changed".to_string(),
+        requested_playback_session_id: requested_playback_session_id.map(str::to_string),
+        current_playback_session_id: current_playback_session_id.map(str::to_string),
+    })
+}
+
+fn command_is_already_reflected(command: &PlaybackCommandDto, snapshot: &crate::protocol::PlaybackSnapshotDto) -> bool {
+    match command {
+        PlaybackCommandDto::SetPaused { paused } => snapshot.is_playing == !paused,
+        PlaybackCommandDto::SeekAbsolute { position } => {
+            (snapshot.position - position).abs() < 0.25
+        }
+        PlaybackCommandDto::SetVolume { volume } => (snapshot.volume - volume.clamp(0.0, 130.0)).abs() < 0.25,
+        PlaybackCommandDto::SetMuted { muted } => snapshot.muted == *muted,
+        PlaybackCommandDto::SetSpeed { speed } => (snapshot.speed - speed).abs() < 0.001,
+        PlaybackCommandDto::SelectAudioTrack { track_id } => snapshot
+            .tracks
+            .iter()
+            .any(|track| track.track_type == "audio" && track.id == *track_id && track.selected),
+        PlaybackCommandDto::SelectSubtitleTrack { track_id } => snapshot
+            .tracks
+            .iter()
+            .any(|track| track.track_type == "sub" && track.id == *track_id && track.selected),
+        PlaybackCommandDto::DisableSubtitles => !snapshot
+            .tracks
+            .iter()
+            .any(|track| track.track_type == "sub" && track.selected),
+        PlaybackCommandDto::SeekRelative { .. }
+        | PlaybackCommandDto::Stop
+        | PlaybackCommandDto::Previous
+        | PlaybackCommandDto::Next
+        | PlaybackCommandDto::PlaySource { .. } => false,
+    }
+}
+
+fn execute_command(
+    mpv: &crate::mpv::MpvHandle,
+    command: PlaybackCommandDto,
+) -> Result<(), CoreErrorDto> {
+    let command_error = |error: String| CoreErrorDto::ExecutionFailed { message: error };
+    match command {
+        PlaybackCommandDto::SetPaused { paused } => {
+            if !paused && mpv.eof_reached() {
+                mpv_command_checked(mpv, &["seek", "0", "absolute", "exact"]).map_err(command_error)?;
+            }
+            mpv_command_checked(mpv, &["set", "pause", if paused { "yes" } else { "no" }]).map_err(command_error)
+        }
+        PlaybackCommandDto::SeekAbsolute { position } => {
+            if !position.is_finite() || position < 0.0 {
+                return Err(CoreErrorDto::InvalidCommand { message: "seek position must be a non-negative finite number".into() });
+            }
+            let position = position.to_string();
+            mpv_command_checked(mpv, &["seek", &position, "absolute"]).map_err(command_error)?;
+            if mpv.eof_reached() {
+                mpv_command_checked(mpv, &["set", "pause", "no"]).map_err(command_error)?;
+            }
+            Ok(())
+        }
+        PlaybackCommandDto::SeekRelative { seconds } => {
+            if !seconds.is_finite() || !(-600.0..=600.0).contains(&seconds) {
+                return Err(CoreErrorDto::InvalidCommand { message: "relative seek must be finite and within 600 seconds".into() });
+            }
+            let seconds = seconds.to_string();
+            mpv_command_checked(mpv, &["seek", &seconds, "relative"]).map_err(command_error)
+        }
+        PlaybackCommandDto::SetVolume { volume } => {
+            if !volume.is_finite() {
+                return Err(CoreErrorDto::InvalidCommand { message: "volume must be finite".into() });
+            }
+            let volume = volume.clamp(0.0, 130.0).to_string();
+            mpv_command_checked(mpv, &["set", "volume", &volume]).map_err(command_error)
+        }
+        PlaybackCommandDto::SetMuted { muted } => {
+            mpv_command_checked(mpv, &["set", "mute", if muted { "yes" } else { "no" }]).map_err(command_error)
+        }
+        PlaybackCommandDto::SetSpeed { speed } => {
+            if !speed.is_finite() || !(0.01..=100.0).contains(&speed) {
+                return Err(CoreErrorDto::InvalidCommand { message: "playback speed must be finite and between 0.01 and 100".into() });
+            }
+            let speed = speed.to_string();
+            mpv_command_checked(mpv, &["set", "speed", &speed]).map_err(command_error)
+        }
+        PlaybackCommandDto::SelectAudioTrack { track_id } => {
+            let track_id = track_id.to_string();
+            mpv_command_checked(mpv, &["set", "aid", &track_id]).map_err(command_error)
+        }
+        PlaybackCommandDto::SelectSubtitleTrack { track_id } => {
+            let track_id = track_id.to_string();
+            mpv_command_checked(mpv, &["set", "sid", &track_id]).map_err(command_error)
+        }
+        PlaybackCommandDto::DisableSubtitles => {
+            mpv_command_checked(mpv, &["set", "sid", "no"]).map_err(command_error)
+        }
+        PlaybackCommandDto::Stop => mpv_command_checked(mpv, &["stop"]).map_err(command_error),
+        PlaybackCommandDto::Previous | PlaybackCommandDto::Next | PlaybackCommandDto::PlaySource { .. } => {
+            Err(CoreErrorDto::InvalidCommand {
+                message: "navigation commands must be handled by the navigation service".into(),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod playback_session_tests {
+    use super::{
+        validate_playback_session, validate_track_selection, PlaybackOutputTarget, PlaybackService,
+        PlaybackSnapshot,
+    };
+    use crate::protocol::{
+        CastPhaseDto, CastSnapshotDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
+        PlaybackSnapshotDto,
+    };
+
+    #[test]
+    fn cast_navigation_clears_the_previous_media_duration() {
+        let mut snapshot = PlaybackSnapshot {
+            position: 90.0,
+            buffered_position: 90.0,
+            duration: 90.0,
+            ..Default::default()
+        };
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Playing,
+            ..Default::default()
+        };
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, None, true);
+        assert!(snapshot.is_playing);
+        assert_eq!(snapshot.duration, 0.0);
+        assert_eq!(snapshot.position, 0.0);
+        assert_eq!(snapshot.buffered_position, 0.0);
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, Some(3.0), false);
+        assert_eq!(snapshot.duration, 0.0);
+        assert_eq!(snapshot.position, 3.0);
+        assert_eq!(snapshot.buffered_position, 3.0);
+    }
+
+    #[test]
+    fn cast_stop_without_a_timeline_keeps_the_last_known_position() {
+        let mut snapshot = PlaybackSnapshot {
+            position: 42.0,
+            buffered_position: 42.0,
+            duration: 60.0,
+            is_playing: true,
+            ..Default::default()
+        };
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Stopped,
+            ..Default::default()
+        };
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, Some(0.0), false);
+        assert!(!snapshot.is_playing);
+        assert_eq!(snapshot.duration, 60.0);
+        assert_eq!(snapshot.position, 42.0);
+        assert_eq!(snapshot.buffered_position, 42.0);
+    }
+
+    #[test]
+    fn cast_progress_distinguishes_unknown_position_from_zero() {
+        let mut snapshot = PlaybackSnapshot {
+            position: 42.0,
+            buffered_position: 42.0,
+            duration: 60.0,
+            ..Default::default()
+        };
+        let cast = CastSnapshotDto {
+            phase: CastPhaseDto::Playing,
+            ..Default::default()
+        };
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, None, false);
+        assert!(snapshot.is_playing);
+        assert_eq!(snapshot.position, 42.0);
+        assert_eq!(snapshot.buffered_position, 42.0);
+
+        PlaybackService::apply_cast_presentation(&mut snapshot, &cast, Some(0.0), false);
+        assert_eq!(snapshot.position, 0.0);
+        assert_eq!(snapshot.buffered_position, 0.0);
+    }
+
+    #[test]
+    fn accepts_seek_for_current_playback_session() {
+        let result = validate_playback_session(
+            &PlaybackCommandDto::SeekAbsolute { position: 42.0 },
+            Some("session-b"),
+            Some("session-b"),
+        );
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rejects_delayed_seek_for_replaced_playback_session() {
+        let result = validate_playback_session(
+            &PlaybackCommandDto::SeekRelative { seconds: 5.0 },
+            Some("session-a"),
+            Some("session-b"),
+        );
+
+        match result {
+            Err(CoreErrorDto::StalePlaybackSession {
+                message,
+                requested_playback_session_id,
+                current_playback_session_id,
+            }) => {
+                assert_eq!(message, "playback session has changed");
+                assert_eq!(requested_playback_session_id.as_deref(), Some("session-a"));
+                assert_eq!(current_playback_session_id.as_deref(), Some("session-b"));
+            }
+            _ => panic!("expected stale playback session error"),
+        }
+    }
+
+    #[test]
+    fn rejects_seek_without_session_after_media_is_loaded() {
+        let result = validate_playback_session(
+            &PlaybackCommandDto::SeekAbsolute { position: 42.0 },
+            None,
+            Some("session-b"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(CoreErrorDto::StalePlaybackSession { .. })
+        ));
+    }
+
+    #[test]
+    fn does_not_require_session_for_last_write_wins_controls() {
+        let result = validate_playback_session(
+            &PlaybackCommandDto::SetVolume { volume: 80.0 },
+            Some("session-a"),
+            Some("session-b"),
+        );
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rejects_track_selection_for_replaced_playback_session() {
+        let result = validate_playback_session(
+            &PlaybackCommandDto::SelectAudioTrack { track_id: 1 },
+            Some("session-a"),
+            Some("session-b"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(CoreErrorDto::StalePlaybackSession { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_track_selection_without_a_playback_session() {
+        let result = validate_playback_session(
+            &PlaybackCommandDto::SelectSubtitleTrack { track_id: 1 },
+            None,
+            Some("session-b"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(CoreErrorDto::StalePlaybackSession { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_track_selection_when_only_the_wrong_track_type_has_the_id() {
+        let snapshot = PlaybackSnapshotDto {
+            tracks: vec![MediaTrackDto {
+                id: 4,
+                track_type: "sub".to_string(),
+                ..MediaTrackDto::default()
+            }],
+            ..PlaybackSnapshotDto::default()
+        };
+
+        let result = validate_track_selection(
+            &PlaybackCommandDto::SelectAudioTrack { track_id: 4 },
+            &snapshot,
+        );
+
+        assert!(matches!(result, Err(CoreErrorDto::InvalidCommand { .. })));
+    }
+
+    #[test]
+    fn accepts_duplicate_track_ids_when_the_requested_type_exists() {
+        let snapshot = PlaybackSnapshotDto {
+            tracks: vec![
+                MediaTrackDto {
+                    id: 1,
+                    track_type: "video".to_string(),
+                    ..MediaTrackDto::default()
+                },
+                MediaTrackDto {
+                    id: 1,
+                    track_type: "audio".to_string(),
+                    ..MediaTrackDto::default()
+                },
+                MediaTrackDto {
+                    id: 1,
+                    track_type: "sub".to_string(),
+                    ..MediaTrackDto::default()
+                },
+            ],
+            ..PlaybackSnapshotDto::default()
+        };
+
+        assert!(validate_track_selection(
+            &PlaybackCommandDto::SelectAudioTrack { track_id: 1 },
+            &snapshot,
+        )
+        .is_ok());
+        assert!(validate_track_selection(
+            &PlaybackCommandDto::SelectSubtitleTrack { track_id: 1 },
+            &snapshot,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn accepts_available_track_of_the_requested_type() {
+        let snapshot = PlaybackSnapshotDto {
+            tracks: vec![MediaTrackDto {
+                id: 4,
+                track_type: "sub".to_string(),
+                ..MediaTrackDto::default()
+            }],
+            ..PlaybackSnapshotDto::default()
+        };
+
+        assert!(validate_track_selection(
+            &PlaybackCommandDto::SelectSubtitleTrack { track_id: 4 },
+            &snapshot,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn rejects_a_track_that_is_not_in_the_current_snapshot() {
+        let result = validate_track_selection(
+            &PlaybackCommandDto::SelectSubtitleTrack { track_id: 99 },
+            &PlaybackSnapshotDto::default(),
+        );
+
+        assert!(matches!(result, Err(CoreErrorDto::InvalidCommand { .. })));
+    }
+
+    #[test]
+    fn output_target_keeps_mpv_authoritative_until_receiver_load_is_confirmed() {
+        for phase in [
+            CastPhaseDto::Idle,
+            CastPhaseDto::Discovering,
+            CastPhaseDto::Connecting,
+            CastPhaseDto::Loading,
+            CastPhaseDto::Disconnected,
+            CastPhaseDto::Error,
+        ] {
+            let snapshot = CastSnapshotDto {
+                phase,
+                session_id: Some("cast-a".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                PlaybackOutputTarget::from_cast_snapshot(&snapshot),
+                PlaybackOutputTarget::LocalMpv,
+            );
+        }
+    }
+
+    #[test]
+    fn output_target_uses_confirmed_cast_session_as_identity() {
+        for phase in [
+            CastPhaseDto::Playing,
+            CastPhaseDto::Paused,
+            CastPhaseDto::Buffering,
+            CastPhaseDto::Stopped,
+        ] {
+            let snapshot = CastSnapshotDto {
+                phase,
+                session_id: Some("cast-b".to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                PlaybackOutputTarget::from_cast_snapshot(&snapshot),
+                PlaybackOutputTarget::Cast {
+                    session_id: "cast-b".to_string(),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn output_target_requires_a_cast_session_identity() {
+        let snapshot = CastSnapshotDto {
+            phase: CastPhaseDto::Playing,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            PlaybackOutputTarget::from_cast_snapshot(&snapshot),
+            PlaybackOutputTarget::LocalMpv,
+        );
+    }
+}
