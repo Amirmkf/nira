@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Nira",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "identifier": "com.nira.player",
   "build": {
     "beforeDevCommand": "pnpm dev:tauri",
@@ -45,7 +45,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDIwNzNBRDRDMjc2RUJBOTYKUldTV3VtNG5USzF6SUVFUDRLVzRvS2hwdkZIcXVYcGRIMzJpRjFBSUM3MndvTTFvQUhCNmpHTHQK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFRjFGN0ExOUQ0OTVERjAKUldUd1hVbWRvZmZ4YnRNSk1jVWt6dC9nalA3cXg3RUh1SmZRc3JoS3YyZHpVVWYwbEdhTWhaY1QK",
       "endpoints": []
     }
   }
