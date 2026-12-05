@@ -37,6 +37,12 @@ runs:
         MPV_TARGET_ARCH: ${{ inputs.arch }}
       run: pnpm setup:libs:win -- --arch ${{ inputs.arch }}
 
+    - name: Cache Tauri bundler tools
+      uses: actions/cache@v4
+      with:
+        path: ~\AppData\Local\tauri
+        key: tauri-bundler-${{ runner.os }}-${{ runner.arch }}-v1
+
     - name: Build Windows NSIS bundle
       shell: pwsh
       run: pnpm bundle:win:release

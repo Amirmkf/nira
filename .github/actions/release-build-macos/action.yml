@@ -39,6 +39,12 @@ runs:
     - name: Install upstream mpv & FFmpeg (Homebrew)
       if: ${{ env.MPV_LOCAL_BUNDLE_DIR == '' && env.MPV_RELEASE_ASSET_URL == '' }}
       shell: bash
+      env:
+        # Ephemeral runners always have fresh taps; the implicit `brew update`
+        # only adds a slow network round trip before the install.
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        HOMEBREW_NO_ENV_HINTS: "1"
       run: |
         set -euo pipefail
         brew install mpv ffmpeg pkg-config

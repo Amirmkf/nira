@@ -21,26 +21,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  plan:
-    name: Plan macOS Matrix
-    runs-on: ubuntu-24.04
-    outputs:
-      matrix: ${{ steps.set.outputs.matrix }}
-    steps:
-      - id: set
-        env:
-          INPUT_ARCH: ${{ inputs.arch }}
-        run: |
-          set -euo pipefail
-          ALL='[{"arch":"arm64","runner":"macos-15"},{"arch":"x64","runner":"macos-15-intel"}]'
-          MATRIX="$(jq -cn --argjson all "$ALL" --arg arch "$INPUT_ARCH" '
-            if $arch == "all" then $all else [$all[] | select(.arch == $arch)] end
-          ')"
-          printf 'matrix=%s\n' "$MATRIX" >> "$GITHUB_OUTPUT"
-
   build:
     name: Build macOS DMG (${{ matrix.arch }})
-    needs: plan
+    if: ${{ inputs.arch == 'all' || inputs.arch == matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     env:
@@ -48,7 +31,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x64
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v6
 
