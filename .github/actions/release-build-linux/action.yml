@@ -37,6 +37,7 @@ runs:
           libswscale-dev \
           libsmbclient-dev \
           patchelf \
+          rpm \
           "$FUSE_PKG" \
           squashfs-tools \
           xdg-utils \
@@ -68,6 +69,12 @@ runs:
           export PKG_CONFIG_PATH="/usr/lib/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
         fi
         pnpm setup:libs
+
+    - name: Cache Tauri bundler tools
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/tauri
+        key: tauri-bundler-${{ runner.os }}-${{ runner.arch }}-v1
 
     - name: Build Linux bundles (Wayland)
       shell: bash

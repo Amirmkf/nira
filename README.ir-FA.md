@@ -147,7 +147,7 @@
 | :--- | :--- | :--- |
 | 🍎 **macOS** | نسخه‌ی ۱۳ به بالا، Apple silicon و Intel | `.dmg` — فایل `Nira.app` را به Applications بکشید |
 | 🪟 **Windows** | x64 و ARM64 | نصب‌کننده‌ی NSIS یا آرشیو Portable |
-| 🐧 **Linux** | x64 و ARM64 | `.deb` یا AppImage |
+| 🐧 **Linux** | x64 و ARM64 | `.deb`، `.rpm` یا AppImage |
 
 > [!NOTE]
 > بیلدهای Linux نشست‌های **Wayland** را هدف گرفته‌اند (روی Ubuntu و Fedora Wayland تست شده)؛ نشست‌های خالص `X11` پشتیبانی نمی‌شوند.

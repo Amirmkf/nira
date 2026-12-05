@@ -155,7 +155,7 @@ Download installers and portable archives from the [releases page](https://githu
 | :--- | :--- | :--- |
 | 🍎 **macOS** | 13+, Apple silicon & Intel | `.dmg` — drag `Nira.app` into Applications |
 | 🪟 **Windows** | x64 & ARM64 | NSIS Setup or Portable archive |
-| 🐧 **Linux** | x64 & ARM64 | `.deb` or AppImage |
+| 🐧 **Linux** | x64 & ARM64 | `.deb`, `.rpm` or AppImage |
 
 > [!NOTE]
 > Linux builds target **Wayland** sessions (tested on Ubuntu and Fedora Wayland); pure `X11` sessions are not supported.

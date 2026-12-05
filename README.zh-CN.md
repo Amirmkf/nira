@@ -140,7 +140,7 @@
 | :--- | :--- | :--- |
 | 🍎 **macOS** | 13+，Apple silicon 与 Intel | `.dmg` — 将 `Nira.app` 拖入 Applications 文件夹 |
 | 🪟 **Windows** | x64 与 ARM64 | NSIS 安装程序或便携存档 |
-| 🐧 **Linux** | x64 与 ARM64 | `.deb` 或 AppImage |
+| 🐧 **Linux** | x64 与 ARM64 | `.deb`、`.rpm` 或 AppImage |
 
 > [!NOTE]
 > Linux 构建面向 **Wayland** 会话（已在 Ubuntu 和 Fedora Wayland 上测试）；不支持纯 `X11` 会话。

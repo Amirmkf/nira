@@ -90,6 +90,67 @@ function writeSha256File(filePath) {
   return shaPath;
 }
 
+function hasCommand(command, versionArgs) {
+  const result = spawnSync(command, versionArgs, { stdio: "ignore" });
+  return result.status === 0;
+}
+
+function readRpmDepends() {
+  const confPath = resolve(projectRoot, "src-tauri", "tauri.conf.json");
+  try {
+    const conf = JSON.parse(readFileSync(confPath, "utf8"));
+    const depends = conf?.bundle?.linux?.rpm?.depends;
+    if (!Array.isArray(depends)) return [];
+    return depends
+      .filter((dep) => typeof dep === "string" && dep.trim().length > 0)
+      .map((dep) => dep.trim());
+  } catch {
+    return [];
+  }
+}
+
+function verifyRpmRequires(rpmPath) {
+  const expected = readRpmDepends();
+  if (expected.length === 0) {
+    throw new Error(
+      `[ERROR] No bundle.linux.rpm.depends configured in src-tauri/tauri.conf.json; refusing to publish ${basename(
+        rpmPath
+      )} without runtime dependencies.`
+    );
+  }
+
+  if (!hasCommand("rpm", ["--version"])) {
+    throw new Error(
+      "[ERROR] The 'rpm' CLI is required to verify the RPM Requires list (install the 'rpm' package)."
+    );
+  }
+
+  const result = spawnSync("rpm", ["-qpR", rpmPath], { encoding: "utf8" });
+  if (result.status !== 0) {
+    const output = [result.stdout ?? "", result.stderr ?? ""].join("\n").trim();
+    throw new Error(
+      `[ERROR] Failed to read the Requires list of ${rpmPath}${output ? `:\n${output}` : ""}`
+    );
+  }
+
+  const requires = new Set(
+    (result.stdout ?? "")
+      .split("\n")
+      .map((line) => line.trim().toLowerCase())
+      .filter((line) => line.length > 0)
+  );
+
+  const missing = expected.filter((dep) => !requires.has(dep.toLowerCase()));
+  if (missing.length > 0) {
+    throw new Error(
+      `[ERROR] ${basename(rpmPath)} is missing required dependencies: ${missing.join(", ")}\n` +
+        "Fix the bundle.linux.rpm.depends list in src-tauri/tauri.conf.json and rebuild."
+    );
+  }
+
+  console.log(`[INFO] RPM Requires verified (${expected.length}): ${expected.join(", ")}`);
+}
+
 function findSingleFile(dir, predicate, description) {
   if (!existsSync(dir)) {
     throw new Error(`[ERROR] Missing bundle directory for ${description}: ${dir}`);
@@ -148,6 +209,17 @@ try {
     copyFileSync(debSource, debTarget);
     writeSha256File(debTarget);
     console.log(`[INFO] Packaged Linux DEB: ${debTarget}`);
+
+    const rpmSource = findSingleFile(
+      resolve(bundleRoot, "rpm"),
+      (name) => name.endsWith(".rpm"),
+      ".rpm package"
+    );
+    const rpmTarget = resolve(outDir, `${productName}-${label}-Linux-${arch}-wayland.rpm`);
+    copyFileSync(rpmSource, rpmTarget);
+    verifyRpmRequires(rpmTarget);
+    writeSha256File(rpmTarget);
+    console.log(`[INFO] Packaged Linux RPM: ${rpmTarget}`);
 
     const appImageSource = findSingleFile(
       resolve(bundleRoot, "appimage"),

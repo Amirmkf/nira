@@ -16,7 +16,7 @@
     "sync:runtime:mac": "node ./scripts/sync_runtime_libs.mjs --platform darwin",
     "sync:runtime:win": "node ./scripts/sync_runtime_libs.mjs --platform win32",
     "check:win:cross": "node ./scripts/run_tauri.mjs --check-env --target x86_64-pc-windows-msvc",
-    "bundle:linux:release": "node ./scripts/prepare_tauri_linuxdeploy_plugin_gtk.mjs && node ./scripts/run_tauri.mjs build --bundles deb,appimage && node ./scripts/bundle_runtime_libs_linux.mjs --profile release",
+    "bundle:linux:release": "node ./scripts/prepare_tauri_linuxdeploy_plugin_gtk.mjs && node ./scripts/run_tauri.mjs build --bundles deb,rpm,appimage && node ./scripts/bundle_runtime_libs_linux.mjs --profile release",
     "bundle:mac:release": "node ./scripts/run_tauri.mjs build --bundles app && bash ./scripts/bundle_runtime_libs_macos.sh ./src-tauri/target/release/bundle/macos/Nira.app && bash ./scripts/bundle_dmg_macos.sh ./src-tauri/target/release/bundle/macos/Nira.app",
     "bundle:win:release": "node ./scripts/run_tauri.mjs build --bundles nsis && node ./scripts/bundle_runtime_libs_windows.mjs --profile release",
     "bundle:win:cross": "node ./scripts/run_tauri.mjs build --target x86_64-pc-windows-msvc --bundles nsis && node ./scripts/bundle_runtime_libs_windows.mjs --target x86_64-pc-windows-msvc --profile release && node ./scripts/package_windows_portable.mjs --target x86_64-pc-windows-msvc --profile release --include-nsis",

@@ -341,8 +341,10 @@ jobs:
           WIN_ARM_SETUP="Nira-${TAG}-Windows-arm64-setup.exe"
           WIN_ARM_PORTABLE="Nira-${TAG}-Windows-arm64-portable.zip"
           LINUX_X64_DEB="Nira-${TAG}-Linux-x64-wayland.deb"
+          LINUX_X64_RPM="Nira-${TAG}-Linux-x64-wayland.rpm"
           LINUX_X64_APPIMAGE="Nira-${TAG}-Linux-x64-wayland.AppImage"
           LINUX_ARM_DEB="Nira-${TAG}-Linux-arm64-wayland.deb"
+          LINUX_ARM_RPM="Nira-${TAG}-Linux-arm64-wayland.rpm"
           LINUX_ARM_APPIMAGE="Nira-${TAG}-Linux-arm64-wayland.AppImage"
 
           : > release/RELEASE_BODY.md
@@ -364,7 +366,9 @@ jobs:
             echo "| Windows (x64, Installer) | [\`${WIN_X64_SETUP}\`](${BASE_URL}/${WIN_X64_SETUP}) |"
             echo "| Windows (arm64, Installer) | [\`${WIN_ARM_SETUP}\`](${BASE_URL}/${WIN_ARM_SETUP}) |"
             echo "| Linux (x64, Wayland, DEB) | [\`${LINUX_X64_DEB}\`](${BASE_URL}/${LINUX_X64_DEB}) |"
+            echo "| Linux (x64, Wayland, RPM) | [\`${LINUX_X64_RPM}\`](${BASE_URL}/${LINUX_X64_RPM}) |"
             echo "| Linux (arm64, Wayland, DEB) | [\`${LINUX_ARM_DEB}\`](${BASE_URL}/${LINUX_ARM_DEB}) |"
+            echo "| Linux (arm64, Wayland, RPM) | [\`${LINUX_ARM_RPM}\`](${BASE_URL}/${LINUX_ARM_RPM}) |"
             echo
             echo "## Experimental Downloads"
             echo
@@ -392,8 +396,7 @@ jobs:
             release/*.exe
             release/*.zip
             release/*.deb
+            release/*.rpm
             release/*.AppImage
-            release/*.sig
-            release/*.sha256
             release/latest.json
           body_path: release/RELEASE_BODY.md

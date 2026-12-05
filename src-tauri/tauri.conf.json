@@ -41,6 +41,23 @@
     ],
     "macOS": {
       "minimumSystemVersion": "10.13"
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libmpv2",
+          "libavformat60",
+          "libavcodec60",
+          "libavutil58",
+          "libswscale7"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "mpv-libs",
+          "ffmpeg-libs"
+        ]
+      }
     }
   },
   "plugins": {
