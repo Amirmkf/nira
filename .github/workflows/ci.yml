@@ -138,7 +138,7 @@ jobs:
           workspaces: src-tauri -> target
           key: linux-check
 
-      - name: Cargo check & test backend
+      - name: Cargo test backend
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -146,7 +146,8 @@ jobs:
           if [ -f src-tauri/Cargo.lock ]; then
             LOCK_FLAG="--locked"
           fi
-          cargo check $LOCK_FLAG --manifest-path src-tauri/Cargo.toml
+          # `cargo test` already builds every target (lib, bins, tests), so a
+          # separate `cargo check` only adds a second compile pass.
           cargo test $LOCK_FLAG --manifest-path src-tauri/Cargo.toml
 
       - name: Verify generated protocol types
@@ -240,22 +241,20 @@ jobs:
 
   build-linux:
     name: Build Linux (${{ matrix.arch }})
+    # Only the fast frontend check gates the packaging builds. The three OS
+    # backend checks stay in the workflow, but waiting for them would serialize
+    # a full Rust check pass in front of the build, which compiles the same
+    # crates anyway.
     if: >-
       ${{
         !cancelled() &&
         github.event_name == 'workflow_dispatch' &&
         needs.changes.outputs.build == 'true' &&
-        contains(fromJson('["success","skipped"]'), needs.frontend-check.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-linux.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-windows.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-macos.result)
+        contains(fromJson('["success","skipped"]'), needs.frontend-check.result)
       }}
     needs:
       - changes
       - frontend-check
-      - backend-check-linux
-      - backend-check-windows
-      - backend-check-macos
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -296,22 +295,20 @@ jobs:
 
   build-windows:
     name: Build Windows (x64)
+    # Only the fast frontend check gates the packaging builds. The three OS
+    # backend checks stay in the workflow, but waiting for them would serialize
+    # a full Rust check pass in front of the build, which compiles the same
+    # crates anyway.
     if: >-
       ${{
         !cancelled() &&
         github.event_name == 'workflow_dispatch' &&
         needs.changes.outputs.build == 'true' &&
-        contains(fromJson('["success","skipped"]'), needs.frontend-check.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-linux.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-windows.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-macos.result)
+        contains(fromJson('["success","skipped"]'), needs.frontend-check.result)
       }}
     needs:
       - changes
       - frontend-check
-      - backend-check-linux
-      - backend-check-windows
-      - backend-check-macos
     runs-on: windows-2022
     timeout-minutes: 50
     steps:
@@ -348,22 +345,20 @@ jobs:
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
+    # Only the fast frontend check gates the packaging builds. The three OS
+    # backend checks stay in the workflow, but waiting for them would serialize
+    # a full Rust check pass in front of the build, which compiles the same
+    # crates anyway.
     if: >-
       ${{
         !cancelled() &&
         github.event_name == 'workflow_dispatch' &&
         needs.changes.outputs.build == 'true' &&
-        contains(fromJson('["success","skipped"]'), needs.frontend-check.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-linux.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-windows.result) &&
-        contains(fromJson('["success","skipped"]'), needs.backend-check-macos.result)
+        contains(fromJson('["success","skipped"]'), needs.frontend-check.result)
       }}
     needs:
       - changes
       - frontend-check
-      - backend-check-linux
-      - backend-check-windows
-      - backend-check-macos
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     env:
