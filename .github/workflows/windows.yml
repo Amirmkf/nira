@@ -21,19 +21,33 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: Resolve build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - name: Select architectures
+        id: set
+        run: |
+          set -euo pipefail
+          X64='{"arch":"x64","runner":"windows-2022"}'
+          ARM64='{"arch":"arm64","runner":"windows-11-arm"}'
+          case "${{ inputs.arch }}" in
+            x64) include="$X64" ;;
+            arm64) include="$ARM64" ;;
+            *) include="$X64,$ARM64" ;;
+          esac
+          echo "matrix={\"include\":[$include]}" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build Windows Packages (${{ matrix.arch }})
-    if: ${{ inputs.arch == 'all' || inputs.arch == matrix.arch }}
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: windows-2022
-          - arch: arm64
-            runner: windows-11-arm
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v6
 
