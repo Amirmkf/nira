@@ -30,7 +30,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/screenshots/Nira.webp" alt="پیش‌نمایش برنامه‌ی Nira" width="100%" />
+  <img src="docs/assets/screenshots/home-dock-dark.png" alt="پیش‌نمایش برنامه‌ی Nira" width="90%" />
 </p>
 
 > **Nira** یک پخش‌کننده‌ی چندرسانه‌ای مدرن و چندسکویی است که بر پایه‌ی **mpv**، **Tauri v2** و **Vue 3** ساخته شده است. این برنامه یک رابط کاربری دسکتاپ استودیویی و صیقل‌خورده را با رندر شتاب‌گرفته‌ی سخت‌افزاری HDR/Dolby Vision، کتابخانه‌های رسانه‌ی محلی و شبکه‌ای (بدون نمایه‌سازی پس‌زمینه)، کنترل از راه دور چنددستگاهی از طریق مرورگر و پخش زنده (Cast) ترکیب می‌کند.
@@ -43,9 +43,9 @@
 - [تصاویر](#screenshots)
 - [نصب](#installation)
 - [میانبرهای صفحه‌کلید](#keyboard-shortcuts)
-- [توسعه](#development)
 - [ذخیره‌سازی داده و امنیت](#data-storage--security)
 - [نقشه‌ی راه](#roadmap)
+- [توسعه](#development)
 - [پرسش‌های متداول و رفع اشکال](#faq--troubleshooting)
 - [مجوز](#license)
 - [قدردانی](#acknowledgements)
@@ -127,6 +127,21 @@
 ## تصاویر
 
 <p align="center">
+  <strong>Home floating sidebar</strong><br>
+  <img src="docs/assets/screenshots/home-floating-dark.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
+  <strong>Home light mode</strong><br>
+  <img src="docs/assets/screenshots/home-dock-light.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
+  <strong>Video playback</strong><br>
+  <img src="docs/assets/screenshots/video-playback.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
   <strong>کنترلر راه دور تحت وب</strong><br>
   <img src="docs/assets/screenshots/remote-controller.webp" alt="کنترلر راه دور تحت وب" width="90%" />
 </p>
@@ -152,6 +167,34 @@
 > [!NOTE]
 > بیلدهای Linux نشست‌های **Wayland** را هدف گرفته‌اند (روی Ubuntu و Fedora Wayland تست شده)؛ نشست‌های خالص `X11` پشتیبانی نمی‌شوند.
 
+### بسته‌های Linux (`.deb` / `.rpm`)
+
+هر دو بسته کتابخانه‌های زمان‌اجرای مورد نیاز را اعلام می‌کنند، بنابراین مدیر بسته خودش آن‌ها را نصب می‌کند — با `apt`/`dnf` نصب کنید، نه با `dpkg -i`/`rpm -i` که تنها کمبودها را گزارش می‌کنند:
+
+| بسته | وابستگی‌های اعلام‌شده |
+| :--- | :--- |
+| `.deb` | `libmpv2`، `libavformat60`، `libavcodec60`، `libavutil58`، `libswscale7` |
+| `.rpm` | `mpv-libs`، `ffmpeg-libs` *(هر دو از RPM Fusion)* |
+
+<div dir="ltr">
+
+```bash
+# Debian / Ubuntu — apt resolves the dependencies
+sudo apt install ./Nira-*.deb
+
+# Fedora — enable RPM Fusion first (mpv-libs and ffmpeg-libs live there), then install;
+# --allowerasing replaces Fedora's ffmpeg-free libraries with the full ones
+sudo dnf install \
+  https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
+  https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install --allowerasing ./Nira-*.rpm
+```
+
+</div>
+
+> [!NOTE]
+> نام وابستگی‌های فایل `.deb` همان sonameهای FFmpeg 6 و `libmpv2` هستند و روی Ubuntu 24.04+ و Debian 13 حل می‌شوند. روی توزیع‌هایی که هنوز FFmpeg 5 دارند (Ubuntu 22.04، Debian 12)، `apt` بسته‌هایی مانند `libavformat60` را قابل تأمین نمی‌داند — در آن صورت بسته را از سورس برای همان توزیع بسازید (بخش [توسعه](#development) را ببینید).
+
 بسته‌های Homebrew cask و winget فقط برای Soia‌ی بالادستی منتشر می‌شوند، بنابراین این فورک از GitHub Releases استفاده می‌کند؛ برای ساخت بسته‌ها توسط خودتان از دستورهای بخش [توسعه](#development) استفاده کنید.
 
 ---
@@ -168,60 +211,6 @@
 | `Esc` | خروج از تمام‌صفحه |
 | دوبار کلیک روی ویدیو | روشن/خاموش کردن تمام‌صفحه |
 | کلیک وسط روی ویدیو | پنهان یا نمایان کردن کنترل‌های پخش *(هاور اشاره‌گر به مدت ۳ ثانیه سرکوب می‌ماند)* |
-
----
-
-<a id="development"></a>
-## توسعه
-
-### ۱. پیش‌نیازها
-
-- **Node.js 22** و **pnpm** *(نسخه در `package.json` تثبیت شده است)*
-- زنجیره‌ابزار **Rust** پایدار (`rustup`)
-- وابستگی‌های ساخت Tauri v2 مخصوص هر پلتفرم (Xcode روی macOS، MSVC Build Tools روی Windows، و بسته‌های توسعه‌ی GTK/WebKitGTK/mpv/FFmpeg روی Linux)
-
-### ۲. راه‌اندازی و اجرا
-
-<div dir="ltr">
-
-```bash
-# Install JS dependencies and prepare mpv/FFmpeg runtime libraries
-pnpm install
-
-# Launch Nira in development mode (Vite on port 3000 + Tauri desktop shell)
-pnpm tauri dev
-```
-
-</div>
-
-برای پیش‌نمایش رابط کاربری در مرورگر بدون پخش بومی، `pnpm dev` را اجرا کنید و `/` را برای پوسته‌ی دسکتاپ یا `/remote.html` را برای کنترلر راه دور وب باز کنید.
-
-### ۳. بررسی‌ها و بیلدها
-
-<div dir="ltr">
-
-```bash
-# Run version checks, architecture/contract checks, and unit/regression tests
-pnpm check:all
-
-# Frontend regressions only (playback flow, sidebar theme, series matcher,
-# favorites toggle planner, and security hardening)
-pnpm check:frontend-regressions
-
-# Typecheck and build both frontend entry points
-pnpm build
-
-# Production platform bundles
-pnpm bundle:mac:release
-pnpm bundle:linux:release
-pnpm bundle:win:release
-
-# Cross-compile Windows NSIS + portable builds from Linux
-pnpm check:win:cross
-pnpm bundle:win:cross
-```
-
-</div>
 
 ---
 
@@ -268,6 +257,165 @@ pnpm bundle:win:cross
 
 > [!NOTE]
 > Dolby Vision روی Linux و پشتیبانی از X11 پروژه‌های بزرگ‌تری هستند و به‌عنوان اهداف بلندمدت پیگیری می‌شوند. بقیه‌ی موارد ممکن است به‌تدریج و نسخه به نسخه عرضه شوند.
+
+---
+
+<a id="development"></a>
+## توسعه
+
+<details>
+  <summary><strong>🚀 راه‌اندازی توسعه، پیش‌نیازها و مراحل بیلد</strong></summary>
+
+### ۱. پیش‌نیازها
+
+- **Node.js 22** و **pnpm** *(نسخه در `package.json` تثبیت شده است)* — نسخه‌ی تثبیت‌شده را با `corepack enable` فعال کنید
+- زنجیره‌ابزار **Rust** پایدار (`rustup`)
+- پوشه‌ی **`dist/`** هنگام اجرای مستقیم `cargo` (`mkdir -p dist`)؛ دستور `pnpm tauri dev` آن را می‌سازد
+- وابستگی‌های ساخت Tauri v2 و کتابخانه‌های زمان‌اجرای mpv/FFmpeg — پیش از نخستین `pnpm tauri dev` بر اساس پلتفرم خود (پایین) نصبشان کنید
+
+### ۲. آماده‌سازی پلتفرم (یک بار برای هر سیستم)
+
+#### macOS (Apple silicon و Intel)
+
+```bash
+# Xcode command line tools و کتابخانه‌های upstream mpv/FFmpeg
+xcode-select --install
+brew install mpv ffmpeg pkg-config
+
+# کپی dylibهای Homebrew و مانیفست MoltenVK ICD به src-tauri/libs،
+# نرمال‌سازی install name و امضای ad-hoc
+pnpm setup:libs
+```
+
+ساخت متقابل بسته‌ی Intel روی Apple silicon به target اضافی Rust نیاز دارد:
+
+```bash
+rustup target add x86_64-apple-darwin
+MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles app
+```
+
+#### Linux (Wayland)
+
+Ubuntu / Debian — هدرهای توسعه به‌همراه ابزارهایی که `pnpm bundle:linux:release` برای ساخت `.deb`، `.rpm` و AppImage لازم دارد:
+
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential curl wget file \
+    libssl-dev libglib2.0-dev libgtk-3-dev \
+    libayatana-appindicator3-dev librsvg2-dev pkg-config \
+    libwebkit2gtk-4.1-dev libmpv-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+    libsmbclient-dev patchelf rpm libfuse2t64 squashfs-tools \
+    xdg-utils desktop-file-utils
+```
+
+در نسخه‌های قدیمی‌تر از Ubuntu 24.04 به‌جای `libfuse2t64` از `libfuse2` استفاده کنید.
+
+Arch / CachyOS:
+
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 librsvg \
+    libayatana-appindicator mpv ffmpeg smbclient patchelf rpm fuse2 \
+    squashfs-tools xdg-utils desktop-file-utils
+```
+
+Fedora:
+
+```bash
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
+    librsvg2-devel libappindicator-gtk3-devel mpv-libs-devel ffmpeg-free-devel \
+    libsmbclient-devel patchelf rpm fuse squashfs-tools xdg-utils desktop-file-utils
+```
+
+سپس کتابخانه‌های زمان‌اجرا را بررسی کنید:
+
+```bash
+pnpm setup:libs
+```
+
+`pnpm setup:libs` از طریق `pkg-config` به‌دنبال `mpv`، `libavformat`، `libavcodec`، `libavutil` و `libswscale` می‌گردد و به کتابخانه‌های توزیع لینک می‌شود؛ `NIRA_USE_SYSTEM_MPV=1` مراحل کتابخانه‌ی همراه را صریحاً رد می‌کند.
+
+#### Windows (x64 و ARM64)
+
+- **Visual Studio C++ Build Tools** با workload *Desktop development with C++* (MSVC و Windows SDK) — برای `cargo` و ساخت کتابخانه‌های import مربوط به mpv لازم است
+- **LLVM** (`winget install LLVM.LLVM`) *یا* همان `dumpbin.exe`/`lib.exe` موجود در MSVC
+- **7-Zip** برای استخراج آرشیوهای دانلودشده‌ی mpv/FFmpeg
+- رانتایم WebView2 (روی Windows 11 از پیش نصب است؛ روی Windows 10 نصب‌کننده‌ی NSIS آن را نصب می‌کند)
+
+```powershell
+pnpm install
+pnpm setup:libs:win -- --arch x64     # روی میزبان ARM64 از --arch arm64 استفاده کنید
+```
+
+`pnpm setup:libs:win` بیلدهای `mpv-dev` و FFmpeg (GPL-shared) را دانلود و کتابخانه‌های import از نوع `.lib` را در `src-tauri/libs/mpv` می‌سازد. Tauri بار اول هنگام اجرای `pnpm bundle:win:release` خودش زنجیره‌ابزار NSIS را دانلود می‌کند.
+
+#### ساخت متقابل بیلدهای Windows از Linux
+
+بیلدهای MSVC برای x64 روی Arch Linux کار می‌کنند:
+
+```bash
+sudo pacman -S --needed clang lld llvm nsis unzip 7zip zip
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+pnpm setup:libs:win -- --target x86_64-pc-windows-msvc
+
+pnpm check:win:cross     # cargo-xwin، ابزارهای llvm، makensis و کتابخانه‌های زمان‌اجرا را بررسی می‌کند
+pnpm bundle:win:cross    # نصب‌کننده‌ی NSIS + نسخه‌ی پرتابل
+```
+
+مرحله‌ی ساخت آرشیو پرتابل به `zip`، `python3` یا `bsdtar` نیاز دارد.
+
+### ۳. راه‌اندازی و اجرا
+
+<div dir="ltr">
+
+```bash
+# Install JS dependencies
+pnpm install
+
+# Prepare/verify the mpv + FFmpeg runtime libraries for your platform
+pnpm setup:libs          # macOS, Linux
+pnpm setup:libs:win      # Windows
+
+# Launch Nira in development mode (Vite on port 3000 + Tauri desktop shell)
+pnpm tauri dev
+```
+
+</div>
+
+برای پیش‌نمایش رابط کاربری در مرورگر بدون پخش بومی، `pnpm dev` را اجرا کنید و `/` را برای پوسته‌ی دسکتاپ یا `/remote.html` را برای کنترلر راه دور وب باز کنید.
+
+متغیرهای محیطی اختیاری: `NIRA_OPENSUBTITLES_API_KEY` برای جست‌وجوی آنلاین زیرنویس، و `MPV_LOCAL_BUNDLE_DIR` / `MPV_RELEASE_ASSET_URL` برای ساخت با یک بسته‌ی mpv سفارشی به‌جای منبع پیش‌فرض.
+
+### ۴. بررسی‌ها و بیلدها
+
+<div dir="ltr">
+
+```bash
+# Run version checks, architecture/contract checks, and unit/regression tests
+pnpm check:all
+
+# Frontend regressions only (playback flow, sidebar theme, series matcher,
+# favorites toggle planner, and security hardening)
+pnpm check:frontend-regressions
+
+# Typecheck and build both frontend entry points
+pnpm build
+
+# Production platform bundles
+pnpm bundle:mac:release
+pnpm bundle:linux:release
+pnpm bundle:win:release
+
+# Cross-compile Windows NSIS + portable builds from Linux
+pnpm check:win:cross
+pnpm bundle:win:cross
+```
+
+</div>
+
+</details>
 
 ---
 

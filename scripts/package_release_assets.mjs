@@ -2,11 +2,13 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
@@ -136,8 +138,10 @@ function verifyRpmRequires(rpmPath) {
   const requires = new Set(
     (result.stdout ?? "")
       .split("\n")
-      .map((line) => line.trim().toLowerCase())
+      .map((line) => line.trim())
       .filter((line) => line.length > 0)
+      // Compare package names only: "mpv-libs >= 0.37" must satisfy "mpv-libs".
+      .map((line) => line.split(/\s+/)[0].toLowerCase())
   );
 
   const missing = expected.filter((dep) => !requires.has(dep.toLowerCase()));
@@ -149,6 +153,27 @@ function verifyRpmRequires(rpmPath) {
   }
 
   console.log(`[INFO] RPM Requires verified (${expected.length}): ${expected.join(", ")}`);
+}
+
+function findLinuxBinary(profileDir, productName) {
+  const candidates = [...new Set(["nira", productName.toLowerCase(), productName])];
+  for (const name of candidates) {
+    const candidate = resolve(profileDir, name);
+    if (!existsSync(candidate)) continue;
+    let stats;
+    try {
+      stats = statSync(candidate);
+    } catch {
+      continue;
+    }
+    if (stats.isFile()) return candidate;
+  }
+
+  throw new Error(
+    `[ERROR] Standalone Linux executable not found in ${profileDir} (looked for ${candidates.join(
+      ", "
+    )}).`
+  );
 }
 
 function findSingleFile(dir, predicate, description) {
@@ -230,6 +255,16 @@ try {
     copyFileSync(appImageSource, appImageTarget);
     writeSha256File(appImageTarget);
     console.log(`[INFO] Packaged Linux AppImage: ${appImageTarget}`);
+
+    const profileDir = targetTriple
+      ? resolve(projectRoot, "src-tauri", "target", targetTriple, profile)
+      : resolve(projectRoot, "src-tauri", "target", profile);
+    const binarySource = findLinuxBinary(profileDir, productName);
+    const binaryTarget = resolve(outDir, `${productName}-${label}-Linux-${arch}-wayland.bin`);
+    copyFileSync(binarySource, binaryTarget);
+    chmodSync(binaryTarget, 0o755);
+    writeSha256File(binaryTarget);
+    console.log(`[INFO] Packaged Linux binary: ${binaryTarget}`);
   } else if (platform === "darwin") {
     const dmgSource = findSingleFile(
       resolve(bundleRoot, "dmg"),

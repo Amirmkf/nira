@@ -28,7 +28,7 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/screenshots/Nira.webp" alt="Nira 应用预览" width="100%" />
+  <img src="docs/assets/screenshots/home-dock-dark.png" alt="Nira 应用预览" width="90%" />
 </p>
 
 > **Nira** 是一款基于 **mpv**、**Tauri v2** 和 **Vue 3** 构建的现代跨平台媒体播放器。它将精致的桌面工作室界面与硬件加速的 HDR/杜比视界渲染、按需本地与网络媒体库、基于浏览器的多设备远程控制以及实时投屏相结合。
@@ -41,8 +41,8 @@
 - [截图](#截图)
 - [安装](#安装)
 - [键盘快捷键](#键盘快捷键)
-- [开发](#开发)
 - [数据存储与安全](#数据存储与安全)
+- [开发](#开发)
 - [常见问题与故障排查](#常见问题与故障排查)
 - [许可证](#许可证)
 - [致谢](#致谢)
@@ -121,6 +121,21 @@
 ## 截图
 
 <p align="center">
+  <strong>Home floating sidebar</strong><br>
+  <img src="docs/assets/screenshots/home-floating-dark.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
+  <strong>Home light mode</strong><br>
+  <img src="docs/assets/screenshots/home-dock-light.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
+  <strong>Video playback</strong><br>
+  <img src="docs/assets/screenshots/video-playback.png" alt="Web Remote Controller" width="90%" />
+</p>
+
+<p align="center">
   <strong>网页遥控器</strong><br>
   <img src="docs/assets/screenshots/remote-controller.webp" alt="网页遥控器" width="90%" />
 </p>
@@ -145,6 +160,30 @@
 > [!NOTE]
 > Linux 构建面向 **Wayland** 会话（已在 Ubuntu 和 Fedora Wayland 上测试）；不支持纯 `X11` 会话。
 
+### Linux 软件包（`.deb` / `.rpm`）
+
+两个包都声明了运行时库依赖，包管理器会自动安装 — 请使用 `apt`/`dnf` 安装，而不是只会报告缺依赖的 `dpkg -i`/`rpm -i`：
+
+| 软件包 | 声明的依赖 |
+| :--- | :--- |
+| `.deb` | `libmpv2`、`libavformat60`、`libavcodec60`、`libavutil58`、`libswscale7` |
+| `.rpm` | `mpv-libs`、`ffmpeg-libs` *（均来自 RPM Fusion）* |
+
+```bash
+# Debian / Ubuntu — apt 会解析依赖
+sudo apt install ./Nira-*.deb
+
+# Fedora — 先启用 RPM Fusion（mpv-libs 与 ffmpeg-libs 位于其中），再安装；
+# --allowerasing 会用完整版替换 Fedora 的 ffmpeg-free 库
+sudo dnf install \
+  https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
+  https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install --allowerasing ./Nira-*.rpm
+```
+
+> [!NOTE]
+> `.deb` 中的依赖名是 FFmpeg 6 / `libmpv2` 的 soname，可在 Ubuntu 24.04+ 与 Debian 13 上解析。若发行版仍提供 FFmpeg 5（Ubuntu 22.04、Debian 12），`apt` 会报告 `libavformat60` 等依赖无法满足 — 请改为在该发行版上从源码构建（参见[开发](#开发)）。
+
 Homebrew cask 和 winget 包仅为上游 Soia 发布，因此本 Fork 仅提供 GitHub Releases；使用[开发](#开发)命令自行构建安装包。
 
 ---
@@ -160,51 +199,6 @@ Homebrew cask 和 winget 包仅为上游 Soia 发布，因此本 Fork 仅提供 
 | `Esc` | 退出全屏 |
 | 双击视频 | 切换全屏 |
 | 中键点击视频 | 隐藏或显示播放控制*（悬停指针将在 3 秒内保持抑制）* |
-
----
-
-## 开发
-
-### 1. 先决条件
-
-- **Node.js 22** 和 **pnpm** *（版本已在 `package.json` 中固定）*
-- **Rust** 稳定工具链（`rustup`）
-- 平台 Tauri v2 构建依赖（macOS 上的 Xcode、Windows 上的 MSVC Build Tools、Linux 上的 GTK/WebKitGTK/mpv/FFmpeg 开发包）
-
-### 2. 设置与运行
-
-```bash
-# 安装 JS 依赖并准备 mpv/FFmpeg 运行时库
-pnpm install
-
-# 以开发模式启动 Nira（Vite 端口 3000 + Tauri 桌面外壳）
-pnpm tauri dev
-```
-
-如需在无原生播放的情况下预览浏览器 UI，运行 `pnpm dev`，打开 `/` 查看桌面外壳，或打开 `/remote.html` 查看网页遥控器。
-
-### 3. 检查与构建
-
-```bash
-# 运行版本检查、架构/契约检查以及单元/回归测试
-pnpm check:all
-
-# 仅前端回归（播放流程、侧边栏主题、剧集匹配器、
-# 收藏切换规划器和安全加固）
-pnpm check:frontend-regressions
-
-# 类型检查并构建两个前端入口
-pnpm build
-
-# 生产平台安装包
-pnpm bundle:mac:release
-pnpm bundle:linux:release
-pnpm bundle:win:release
-
-# 从 Linux 交叉编译 Windows NSIS + 便携构建
-pnpm check:win:cross
-pnpm bundle:win:cross
-```
 
 ---
 
@@ -248,6 +242,156 @@ pnpm bundle:win:cross
 
 > [!NOTE]
 > Linux 上的杜比视界和 X11 支持是更庞大的工程，作为长期目标跟踪。其他所有内容可能会逐步、逐版本落地。
+
+---
+
+## 开发
+
+<details>
+  <summary><strong>🚀 开发环境、先决条件与构建步骤</strong></summary>
+
+### 1. 先决条件
+
+- **Node.js 22** 和 **pnpm** *（版本已在 `package.json` 中固定）* — 使用 `corepack enable` 启用固定版本
+- **Rust** 稳定工具链（`rustup`）
+- 直接运行 `cargo` 时需要的 **`dist/`** 目录（`mkdir -p dist`）；`pnpm tauri dev` 会自动创建
+- 平台 Tauri v2 构建依赖与 mpv/FFmpeg 运行时库 — 首次运行 `pnpm tauri dev` 前，请按下面的平台说明安装
+
+### 2. 平台准备（每台机器只需一次）
+
+#### macOS（Apple silicon 与 Intel）
+
+```bash
+# Xcode 命令行工具以及上游 mpv/FFmpeg 库
+xcode-select --install
+brew install mpv ffmpeg pkg-config
+
+# 将 Homebrew 的 dylib 与 MoltenVK ICD 清单复制到 src-tauri/libs，
+# 规范化 install name 并进行 ad-hoc 签名
+pnpm setup:libs
+```
+
+在 Apple silicon 上交叉构建 Intel 包还需要额外的 Rust target：
+
+```bash
+rustup target add x86_64-apple-darwin
+MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles app
+```
+
+#### Linux（Wayland）
+
+Ubuntu / Debian — 开发头文件，以及 `pnpm bundle:linux:release` 构建 `.deb`、`.rpm` 和 AppImage 所需的工具：
+
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential curl wget file \
+    libssl-dev libglib2.0-dev libgtk-3-dev \
+    libayatana-appindicator3-dev librsvg2-dev pkg-config \
+    libwebkit2gtk-4.1-dev libmpv-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+    libsmbclient-dev patchelf rpm libfuse2t64 squashfs-tools \
+    xdg-utils desktop-file-utils
+```
+
+Ubuntu 24.04 之前的版本请把 `libfuse2t64` 换成 `libfuse2`。
+
+Arch / CachyOS：
+
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 librsvg \
+    libayatana-appindicator mpv ffmpeg smbclient patchelf rpm fuse2 \
+    squashfs-tools xdg-utils desktop-file-utils
+```
+
+Fedora：
+
+```bash
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
+    librsvg2-devel libappindicator-gtk3-devel mpv-libs-devel ffmpeg-free-devel \
+    libsmbclient-devel patchelf rpm fuse squashfs-tools xdg-utils desktop-file-utils
+```
+
+然后校验运行时库：
+
+```bash
+pnpm setup:libs
+```
+
+`pnpm setup:libs` 会通过 `pkg-config` 查找 `mpv`、`libavformat`、`libavcodec`、`libavutil` 和 `libswscale` 并链接发行版提供的库；`NIRA_USE_SYSTEM_MPV=1` 可显式跳过捆绑库步骤。
+
+#### Windows（x64 与 ARM64）
+
+- **Visual Studio C++ Build Tools**，勾选 *使用 C++ 的桌面开发* 工作负载（MSVC、Windows SDK）— `cargo` 及生成 mpv 导入库时必需
+- **LLVM**（`winget install LLVM.LLVM`）*或* 用于同一步骤的 MSVC `dumpbin.exe`/`lib.exe`
+- **7-Zip**，用于解压下载的 mpv/FFmpeg 压缩包
+- WebView2 运行时（Windows 11 已内置；Windows 10 上由 NSIS 安装程序安装）
+
+```powershell
+pnpm install
+pnpm setup:libs:win -- --arch x64     # ARM64 主机使用 --arch arm64
+```
+
+`pnpm setup:libs:win` 会下载 `mpv-dev` 与 GPL-shared 版 FFmpeg 构建，并在 `src-tauri/libs/mpv` 下生成 `.lib` 导入库。首次运行 `pnpm bundle:win:release` 时 Tauri 会自动下载 NSIS 工具链。
+
+#### 从 Linux 交叉编译 Windows 构建
+
+x64 MSVC 构建可在 Arch Linux 上完成：
+
+```bash
+sudo pacman -S --needed clang lld llvm nsis unzip 7zip zip
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+pnpm setup:libs:win -- --target x86_64-pc-windows-msvc
+
+pnpm check:win:cross     # 校验 cargo-xwin、llvm 工具、makensis 与运行时库
+pnpm bundle:win:cross    # NSIS 安装程序 + 便携 zip
+```
+
+便携包步骤需要 `zip`、`python3` 或 `bsdtar`。
+
+### 3. 设置与运行
+
+```bash
+# 安装 JS 依赖
+pnpm install
+
+# 准备/校验当前平台的 mpv + FFmpeg 运行时库
+pnpm setup:libs          # macOS、Linux
+pnpm setup:libs:win      # Windows
+
+# 以开发模式启动 Nira（Vite 端口 3000 + Tauri 桌面外壳）
+pnpm tauri dev
+```
+
+如需在无原生播放的情况下预览浏览器 UI，运行 `pnpm dev`，打开 `/` 查看桌面外壳，或打开 `/remote.html` 查看网页遥控器。
+
+可选环境变量：`NIRA_OPENSUBTITLES_API_KEY` 用于在线字幕搜索；`MPV_LOCAL_BUNDLE_DIR` / `MPV_RELEASE_ASSET_URL` 可用自定义 mpv 捆绑包替代默认来源。
+
+### 4. 检查与构建
+
+```bash
+# 运行版本检查、架构/契约检查以及单元/回归测试
+pnpm check:all
+
+# 仅前端回归（播放流程、侧边栏主题、剧集匹配器、
+# 收藏切换规划器和安全加固）
+pnpm check:frontend-regressions
+
+# 类型检查并构建两个前端入口
+pnpm build
+
+# 生产平台安装包
+pnpm bundle:mac:release
+pnpm bundle:linux:release
+pnpm bundle:win:release
+
+# 从 Linux 交叉编译 Windows NSIS + 便携构建
+pnpm check:win:cross
+pnpm bundle:win:cross
+```
+
+</details>
 
 ---
 

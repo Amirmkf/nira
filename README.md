@@ -41,8 +41,8 @@
 - [Screenshots](#screenshots)
 - [Installation](#installation)
 - [Keyboard Shortcuts](#keyboard-shortcuts)
-- [Development](#development)
 - [Data Storage & Security](#data-storage--security)
+- [Development](#development)
 - [FAQ & Troubleshooting](#faq--troubleshooting)
 - [License](#license)
 - [Acknowledgements](#acknowledgements)
@@ -160,6 +160,30 @@ Download installers and portable archives from the [releases page](https://githu
 > [!NOTE]
 > Linux builds target **Wayland** sessions (tested on Ubuntu and Fedora Wayland); pure `X11` sessions are not supported.
 
+### Linux packages (`.deb` / `.rpm`)
+
+Both packages declare their runtime libraries, so the package manager installs them for you — install with `apt`/`dnf` rather than `dpkg -i`/`rpm -i`, which only report what is missing:
+
+| Package | Declared dependencies |
+| :--- | :--- |
+| `.deb` | `libmpv2`, `libavformat60`, `libavcodec60`, `libavutil58`, `libswscale7` |
+| `.rpm` | `mpv-libs`, `ffmpeg-libs` *(both from RPM Fusion)* |
+
+```bash
+# Debian / Ubuntu — apt resolves the dependencies
+sudo apt install ./Nira-*.deb
+
+# Fedora — enable RPM Fusion first (mpv-libs and ffmpeg-libs live there), then install;
+# --allowerasing replaces Fedora's ffmpeg-free libraries with the full ones
+sudo dnf install \
+  https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
+  https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
+sudo dnf install --allowerasing ./Nira-*.rpm
+```
+
+> [!NOTE]
+> The `.deb` dependency names are the FFmpeg 6 / `libmpv2` sonames, so they resolve on Ubuntu 24.04+ and Debian 13. On releases that still ship FFmpeg 5 (Ubuntu 22.04, Debian 12) `apt` reports `libavformat60` and friends as unsatisfiable — build that distro's package from source instead (see [Development](#development)).
+
 Homebrew cask and winget packages are published for upstream Soia only, so this fork ships GitHub Releases; use the [Development](#development) commands to build the bundles yourself.
 
 ---
@@ -175,51 +199,6 @@ Homebrew cask and winget packages are published for upstream Soia only, so this 
 | `Esc` | Exit fullscreen |
 | Double-click video | Toggle fullscreen |
 | Middle-click video | Hide or show playback controls *(pointer hover stays suppressed for 3s)* |
-
----
-
-## Development
-
-### 1. Prerequisites
-
-- **Node.js 22** and **pnpm** *(version pinned in `package.json`)*
-- **Rust** stable toolchain (`rustup`)
-- Platform Tauri v2 build dependencies (Xcode on macOS, MSVC Build Tools on Windows, GTK/WebKitGTK/mpv/FFmpeg dev packages on Linux)
-
-### 2. Setup & Run
-
-```bash
-# Install JS dependencies and prepare mpv/FFmpeg runtime libraries
-pnpm install
-
-# Launch Nira in development mode (Vite on port 3000 + Tauri desktop shell)
-pnpm tauri dev
-```
-
-For browser UI preview without native playback, run `pnpm dev` and open `/` for the desktop shell or `/remote.html` for the web remote controller.
-
-### 3. Checks & Builds
-
-```bash
-# Run version checks, architecture/contract checks, and unit/regression tests
-pnpm check:all
-
-# Frontend regressions only (playback flow, sidebar theme, series matcher,
-# favorites toggle planner, and security hardening)
-pnpm check:frontend-regressions
-
-# Typecheck and build both frontend entry points
-pnpm build
-
-# Production platform bundles
-pnpm bundle:mac:release
-pnpm bundle:linux:release
-pnpm bundle:win:release
-
-# Cross-compile Windows NSIS + portable builds from Linux
-pnpm check:win:cross
-pnpm bundle:win:cross
-```
 
 ---
 
@@ -263,6 +242,156 @@ Application data lives in your OS's standard Tauri local app data directory:
 
 > [!NOTE]
 > Dolby Vision on Linux and X11 support are larger undertakings and are tracked as long-term goals. Everything else may land incrementally, release by release.
+
+---
+
+## Development
+
+<details>
+  <summary><strong>🚀 Development setup, prerequisites &amp; build steps</strong></summary>
+
+### 1. Prerequisites
+
+- **Node.js 22** and **pnpm** *(version pinned in `package.json`)* — enable the pinned version with `corepack enable`
+- **Rust** stable toolchain (`rustup`)
+- **`dist/`** directory when you run `cargo` directly (`mkdir -p dist`); `pnpm tauri dev` creates it for you
+- Platform Tauri v2 build dependencies and the mpv/FFmpeg runtime libraries — install them per platform below before the first `pnpm tauri dev`
+
+### 2. Platform setup (do this once, per machine)
+
+#### macOS (Apple silicon & Intel)
+
+```bash
+# Xcode command line tools and the upstream mpv/FFmpeg libraries
+xcode-select --install
+brew install mpv ffmpeg pkg-config
+
+# Copy Homebrew dylibs + the MoltenVK ICD manifest into src-tauri/libs,
+# normalize install names and ad-hoc sign them
+pnpm setup:libs
+```
+
+Cross-building Intel bundles on Apple silicon needs the extra Rust target:
+
+```bash
+rustup target add x86_64-apple-darwin
+MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles app
+```
+
+#### Linux (Wayland)
+
+Ubuntu / Debian — development headers plus the tools `pnpm bundle:linux:release` uses to build `.deb`, `.rpm` and AppImage:
+
+```bash
+sudo apt update
+sudo apt install -y \
+    build-essential curl wget file \
+    libssl-dev libglib2.0-dev libgtk-3-dev \
+    libayatana-appindicator3-dev librsvg2-dev pkg-config \
+    libwebkit2gtk-4.1-dev libmpv-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+    libsmbclient-dev patchelf rpm libfuse2t64 squashfs-tools \
+    xdg-utils desktop-file-utils
+```
+
+Use `libfuse2` instead of `libfuse2t64` on releases older than Ubuntu 24.04.
+
+Arch / CachyOS:
+
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 librsvg \
+    libayatana-appindicator mpv ffmpeg smbclient patchelf rpm fuse2 \
+    squashfs-tools xdg-utils desktop-file-utils
+```
+
+Fedora:
+
+```bash
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
+    librsvg2-devel libappindicator-gtk3-devel mpv-libs-devel ffmpeg-free-devel \
+    libsmbclient-devel patchelf rpm fuse squashfs-tools xdg-utils desktop-file-utils
+```
+
+Then verify the runtime libraries:
+
+```bash
+pnpm setup:libs
+```
+
+`pnpm setup:libs` looks for `mpv`, `libavformat`, `libavcodec`, `libavutil` and `libswscale` through `pkg-config` and links the distro libraries; `NIRA_USE_SYSTEM_MPV=1` skips the bundled-library steps explicitly.
+
+#### Windows (x64 & ARM64)
+
+- **Visual Studio C++ Build Tools** with the *Desktop development with C++* workload (MSVC, Windows SDK) — needed by `cargo` and to generate mpv import libraries
+- **LLVM** (`winget install LLVM.LLVM`) *or* the MSVC `dumpbin.exe`/`lib.exe` used for the same step
+- **7-Zip** to extract the downloaded mpv/FFmpeg archives
+- WebView2 runtime (preinstalled on Windows 11; the NSIS setup installs it on Windows 10)
+
+```powershell
+pnpm install
+pnpm setup:libs:win -- --arch x64     # use --arch arm64 on ARM64 hosts
+```
+
+`pnpm setup:libs:win` downloads `mpv-dev` and GPL-shared FFmpeg builds and generates the `.lib` import libraries under `src-tauri/libs/mpv`. Tauri downloads the NSIS toolchain itself the first time you run `pnpm bundle:win:release`.
+
+#### Cross-compiling Windows builds from Linux
+
+x64 MSVC builds work from Arch Linux:
+
+```bash
+sudo pacman -S --needed clang lld llvm nsis unzip 7zip zip
+rustup target add x86_64-pc-windows-msvc
+cargo install --locked cargo-xwin
+pnpm setup:libs:win -- --target x86_64-pc-windows-msvc
+
+pnpm check:win:cross     # verifies cargo-xwin, the llvm tools, makensis and the runtime libs
+pnpm bundle:win:cross    # NSIS installer + portable zip
+```
+
+`zip`, `python3` or `bsdtar` is required for the portable archive step.
+
+### 3. Setup & Run
+
+```bash
+# Install JS dependencies
+pnpm install
+
+# Prepare/verify the mpv + FFmpeg runtime libraries for your platform
+pnpm setup:libs          # macOS, Linux
+pnpm setup:libs:win      # Windows
+
+# Launch Nira in development mode (Vite on port 3000 + Tauri desktop shell)
+pnpm tauri dev
+```
+
+For browser UI preview without native playback, run `pnpm dev` and open `/` for the desktop shell or `/remote.html` for the web remote controller.
+
+Optional environment variables: `NIRA_OPENSUBTITLES_API_KEY` for online subtitle search, and `MPV_LOCAL_BUNDLE_DIR` / `MPV_RELEASE_ASSET_URL` to build against a custom mpv bundle instead of the default source.
+
+### 4. Checks & Builds
+
+```bash
+# Run version checks, architecture/contract checks, and unit/regression tests
+pnpm check:all
+
+# Frontend regressions only (playback flow, sidebar theme, series matcher,
+# favorites toggle planner, and security hardening)
+pnpm check:frontend-regressions
+
+# Typecheck and build both frontend entry points
+pnpm build
+
+# Production platform bundles
+pnpm bundle:mac:release
+pnpm bundle:linux:release
+pnpm bundle:win:release
+
+# Cross-compile Windows NSIS + portable builds from Linux
+pnpm check:win:cross
+pnpm bundle:win:cross
+```
+
+</details>
 
 ---
 
