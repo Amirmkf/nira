@@ -88,7 +88,9 @@ runs:
         set -euo pipefail
         DEPS_PREFIX="${RUNNER_TEMP:-/tmp}/linux-media-deps"
         mkdir -p "$DEPS_PREFIX"
-        if [ -x "$DEPS_PREFIX/bin/wayland-scanner" ] && [ -f "$DEPS_PREFIX/lib/pkgconfig/vulkan.pc" ]; then
+        if [ -x "$DEPS_PREFIX/bin/wayland-scanner" ] && \
+           [ -f "$DEPS_PREFIX/lib/pkgconfig/vulkan.pc" ] && \
+           [ -f "$DEPS_PREFIX/include/vk_video/vulkan_video_codec_av1std.h" ]; then
           echo "[INFO] Reusing cached Wayland/Vulkan dev prefix at $DEPS_PREFIX"
           # The cache may come from a runner with a different temp path.
           for pc in "$DEPS_PREFIX/lib/pkgconfig"/*.pc; do
@@ -113,8 +115,9 @@ runs:
             "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VULKAN_HEADERS_VERSION}.tar.gz" \
             -o "$work/vulkan-headers.tar.gz"
           tar -xzf "$work/vulkan-headers.tar.gz" -C "$work"
-          mkdir -p "$DEPS_PREFIX/include/vulkan" "$DEPS_PREFIX/lib/pkgconfig"
-          cp -a "$work/Vulkan-Headers-${VULKAN_HEADERS_VERSION}/include/vulkan/." "$DEPS_PREFIX/include/vulkan/"
+          mkdir -p "$DEPS_PREFIX/include" "$DEPS_PREFIX/lib/pkgconfig"
+          # vulkan_core.h includes vk_video/*.h, so copy the whole include tree.
+          cp -a "$work/Vulkan-Headers-${VULKAN_HEADERS_VERSION}/include/." "$DEPS_PREFIX/include/"
 
           MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
           VK_LIBDIR=""
@@ -150,6 +153,10 @@ runs:
         fi
         if ! PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig" pkg-config --atleast-version=1.4.309 vulkan; then
           echo "[ERROR] vulkan >= 1.4.309 not available under $DEPS_PREFIX" >&2
+          exit 1
+        fi
+        if [ ! -f "$DEPS_PREFIX/include/vk_video/vulkan_video_codec_av1std.h" ]; then
+          echo "[ERROR] Vulkan video headers are missing under $DEPS_PREFIX/include/vk_video" >&2
           exit 1
         fi
 
