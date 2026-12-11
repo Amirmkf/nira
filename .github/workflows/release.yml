@@ -346,8 +346,8 @@ jobs:
           LINUX_ARM_DEB="Nira-${TAG}-Linux-arm64-wayland.deb"
           LINUX_ARM_RPM="Nira-${TAG}-Linux-arm64-wayland.rpm"
           LINUX_ARM_APPIMAGE="Nira-${TAG}-Linux-arm64-wayland.AppImage"
-          LINUX_X64_BINARY="Nira-${TAG}-Linux-x64-wayland.bin"
-          LINUX_ARM_BINARY="Nira-${TAG}-Linux-arm64-wayland.bin"
+          LINUX_X64_ARCHIVE="Nira-${TAG}-Linux-x64-wayland.tar.gz"
+          LINUX_ARM_ARCHIVE="Nira-${TAG}-Linux-arm64-wayland.tar.gz"
 
           : > release/RELEASE_BODY.md
 
@@ -374,8 +374,7 @@ jobs:
             echo
             echo "## Experimental Downloads"
             echo
-            echo "> Windows Portable, Linux AppImage and the standalone Linux binary are currently experimental."
-            echo "> The Linux binary needs libmpv and FFmpeg installed on your system."
+            echo "> Windows Portable, Linux AppImage and the standalone Linux archive are currently experimental."
             echo
             echo "| Platform | Download |"
             echo "| --- | --- |"
@@ -383,8 +382,8 @@ jobs:
             echo "| Windows (arm64, Portable) | [\`${WIN_ARM_PORTABLE}\`](${BASE_URL}/${WIN_ARM_PORTABLE}) |"
             echo "| Linux (x64, Wayland) | [\`${LINUX_X64_APPIMAGE}\`](${BASE_URL}/${LINUX_X64_APPIMAGE}) |"
             echo "| Linux (arm64, Wayland) | [\`${LINUX_ARM_APPIMAGE}\`](${BASE_URL}/${LINUX_ARM_APPIMAGE}) |"
-            echo "| Linux (x64, Wayland, Binary) | [\`${LINUX_X64_BINARY}\`](${BASE_URL}/${LINUX_X64_BINARY}) |"
-            echo "| Linux (arm64, Wayland, Binary) | [\`${LINUX_ARM_BINARY}\`](${BASE_URL}/${LINUX_ARM_BINARY}) |"
+            echo "| Linux (x64, Wayland, Portable Archive) | [\`${LINUX_X64_ARCHIVE}\`](${BASE_URL}/${LINUX_X64_ARCHIVE}) |"
+            echo "| Linux (arm64, Wayland, Portable Archive) | [\`${LINUX_ARM_ARCHIVE}\`](${BASE_URL}/${LINUX_ARM_ARCHIVE}) |"
           } >> release/RELEASE_BODY.md
 
       - name: Publish GitHub Release
@@ -397,12 +396,11 @@ jobs:
           prerelease: ${{ inputs.prerelease }}
           files: |
             release/*.dmg
-            release/*.app.tar.gz
+            release/*.tar.gz
             release/*.exe
             release/*.zip
             release/*.deb
             release/*.rpm
             release/*.AppImage
-            release/*.bin
             release/latest.json
           body_path: release/RELEASE_BODY.md

@@ -19,17 +19,27 @@ const projectRoot = dirname(scriptDir);
 const syncScript = resolve(scriptDir, "sync_runtime_libs.mjs");
 const applyScript = resolve(scriptDir, "apply_runtime_libs.mjs");
 const tauriRuntimeMacConfigPath = resolve(projectRoot, "src-tauri", "tauri.runtime.macos.json");
+const tauriRuntimeLinuxConfigPath = resolve(
+    projectRoot,
+    "src-tauri",
+    "tauri.runtime.linux.json"
+);
+const tauriSystemMpvLinuxConfigPath = resolve(
+    projectRoot,
+    "src-tauri",
+    "tauri.system-mpv.linux.json"
+);
 const runtimeLibsDir = resolve(projectRoot, "src-tauri", "libs");
 const mpvRuntimeLibsDir = resolve(runtimeLibsDir, "mpv");
 const devFrameworksDir = resolve(projectRoot, "src-tauri", "target", "Frameworks");
 const devVulkanIcdPath = resolve(
-  projectRoot,
-  "src-tauri",
-  "target",
-  "Frameworks",
-  "vulkan",
-  "icd.d",
-  "MoltenVK_icd.json"
+    projectRoot,
+    "src-tauri",
+    "target",
+    "Frameworks",
+    "vulkan",
+    "icd.d",
+    "MoltenVK_icd.json"
 );
 const libsVulkanIcdPath = resolve(projectRoot, "src-tauri", "libs", "mpv", "MoltenVK_icd.json");
 
@@ -86,11 +96,11 @@ const explicitTargetTriple = readArgValue(tauriArgs, ["--target", "-t"]);
 const targetTriple = explicitTargetTriple || process.env.CARGO_BUILD_TARGET || "";
 const targetPlatform = platformFromTargetTriple(targetTriple) || process.platform;
 const resolvedWindowsTriple =
-  targetPlatform === "win32" ? targetTriple || defaultWindowsTripleForHost() : "";
+    targetPlatform === "win32" ? targetTriple || defaultWindowsTripleForHost() : "";
 const isCrossCompilingWindows = targetPlatform === "win32" && process.platform !== "win32";
 const isMsvcWindowsTarget =
-  targetPlatform === "win32" &&
-  (!resolvedWindowsTriple || resolvedWindowsTriple.endsWith("-msvc"));
+    targetPlatform === "win32" &&
+    (!resolvedWindowsTriple || resolvedWindowsTriple.endsWith("-msvc"));
 
 function isNsisBundleRequested() {
   if (targetPlatform !== "win32") return false;
@@ -101,20 +111,20 @@ function isNsisBundleRequested() {
   const bundlesArg = readArgValue(tauriArgs, ["--bundles", "-b"]);
   if (!bundlesArg) return true;
   const parts = bundlesArg
-    .split(",")
-    .map((item) => item.trim().toLowerCase())
-    .filter(Boolean);
+      .split(",")
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
   return parts.includes("nsis") || parts.includes("all");
 }
 
 function findExecutableOnPath(command, envObj = process.env) {
   const pathKey =
-    Object.keys(envObj).find((k) => k.toLowerCase() === "path") ?? "PATH";
+      Object.keys(envObj).find((k) => k.toLowerCase() === "path") ?? "PATH";
   const pathEntries = (envObj[pathKey] || "").split(delimiter).filter(Boolean);
   const exts =
-    process.platform === "win32"
-      ? (envObj.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
-      : [""];
+      process.platform === "win32"
+          ? (envObj.PATHEXT || ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+          : [""];
 
   for (const dir of pathEntries) {
     for (const ext of exts) {
@@ -183,9 +193,9 @@ function isRustupTargetInstalled(triple) {
     return { checked: false, installed: false };
   }
   const installedTargets = (result.stdout || "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
   return { checked: true, installed: installedTargets.includes(triple) };
 }
 
@@ -250,7 +260,7 @@ function inspectWindowsRuntimeLibs() {
   const mpvLibs = ["mpv.lib", "mpv-2.lib", "libmpv.lib", "libmpv-2.lib"];
   const hasMpvLib = mpvLibs.some((name) => existsSync(resolve(mpvRuntimeLibsDir, name)));
   const missingFfmpeg = ["avformat", "avcodec", "avutil", "swscale"].filter(
-    (name) => !existsSync(resolve(mpvRuntimeLibsDir, `${name}.lib`))
+      (name) => !existsSync(resolve(mpvRuntimeLibsDir, `${name}.lib`))
   );
   if (!hasMpvLib || missingFfmpeg.length > 0) {
     const missing = [
@@ -280,11 +290,11 @@ function runWindowsCrossPreflight({ checkOnly = false } = {}) {
   const rustupStatus = isRustupTargetInstalled(resolvedWindowsTriple);
   if (!rustupStatus.checked) {
     errors.push(
-      `Cannot verify Rust target '${resolvedWindowsTriple}' (missing \`rustup\`). Run: rustup target add ${resolvedWindowsTriple}`
+        `Cannot verify Rust target '${resolvedWindowsTriple}' (missing \`rustup\`). Run: rustup target add ${resolvedWindowsTriple}`
     );
   } else if (!rustupStatus.installed) {
     errors.push(
-      `Missing Rust target '${resolvedWindowsTriple}'. Install with: rustup target add ${resolvedWindowsTriple}`
+        `Missing Rust target '${resolvedWindowsTriple}'. Install with: rustup target add ${resolvedWindowsTriple}`
     );
   } else {
     infos.push(`rustup target (${resolvedWindowsTriple}): OK`);
@@ -293,7 +303,7 @@ function runWindowsCrossPreflight({ checkOnly = false } = {}) {
   if (isMsvcWindowsTarget) {
     if (!hasCargoSubcommand("xwin") && !findExecutableOnPath("cargo-xwin")) {
       errors.push(
-        "Missing `cargo-xwin` for MSVC cross-compilation. Install with: cargo install --locked cargo-xwin"
+          "Missing `cargo-xwin` for MSVC cross-compilation. Install with: cargo install --locked cargo-xwin"
       );
     } else {
       infos.push("cargo-xwin: OK");
@@ -302,7 +312,7 @@ function runWindowsCrossPreflight({ checkOnly = false } = {}) {
     for (const llvmTool of ["clang", "lld-link", "llvm-rc", "llvm-dlltool", "llvm-readobj"]) {
       if (!findExecutableOnPath(llvmTool)) {
         errors.push(
-          `Missing \`${llvmTool}\` (install on Arch Linux: sudo pacman -S --needed clang lld llvm)`
+            `Missing \`${llvmTool}\` (install on Arch Linux: sudo pacman -S --needed clang lld llvm)`
         );
       } else {
         infos.push(`${llvmTool}: OK`);
@@ -316,11 +326,11 @@ function runWindowsCrossPreflight({ checkOnly = false } = {}) {
       errors.push("Missing `makensis` for NSIS installer bundling (Arch Linux: sudo pacman -S --needed nsis).");
     } else if (makensisProbe.needsX86TargetOverride && !makensisProbe.supportsX86Unicode) {
       errors.push(
-        "Arch `makensis` defaults to NSIS_CPU=amd64 and `Target x86-unicode` is unavailable; check your `nsis` package."
+          "Arch `makensis` defaults to NSIS_CPU=amd64 and `Target x86-unicode` is unavailable; check your `nsis` package."
       );
     } else if (makensisProbe.needsX86TargetOverride) {
       infos.push(
-        `makensis (${makensisProbe.path}): defaults to amd64; Target x86-unicode shim enabled`
+          `makensis (${makensisProbe.path}): defaults to amd64; Target x86-unicode shim enabled`
       );
     } else {
       infos.push(`makensis (${makensisProbe.path}): OK`);
@@ -331,7 +341,7 @@ function runWindowsCrossPreflight({ checkOnly = false } = {}) {
     const runtimeCheck = inspectWindowsRuntimeLibs();
     if (!runtimeCheck.ok) {
       errors.push(
-        `${runtimeCheck.reason}. Prepare Windows runtime libs with: pnpm setup:libs:win`
+          `${runtimeCheck.reason}. Prepare Windows runtime libs with: pnpm setup:libs:win`
       );
     } else {
       const syncResult = runNodeScript([
@@ -344,7 +354,7 @@ function runWindowsCrossPreflight({ checkOnly = false } = {}) {
       ]);
       if (syncResult.status !== 0) {
         errors.push(
-          `Windows runtime manifest out of sync. Run: node ./scripts/sync_runtime_libs.mjs --platform win32 --target ${resolvedWindowsTriple}`
+            `Windows runtime manifest out of sync. Run: node ./scripts/sync_runtime_libs.mjs --platform win32 --target ${resolvedWindowsTriple}`
         );
       } else {
         infos.push(`Windows runtime libs (${resolvedWindowsTriple}): OK`);
@@ -410,15 +420,15 @@ if (isCrossCompilingWindows && isDevOrBuild) {
 function hasBundledLinuxRuntimeLibs(dir) {
   if (!existsSync(dir)) return false;
   return ["libmpv.so", "libmpv.so.2", "libmpv.so.1"].some((name) =>
-    existsSync(resolve(dir, name))
+      existsSync(resolve(dir, name))
   );
 }
 
 const useSystemMpv =
-  process.env.NIRA_USE_SYSTEM_MPV === "1" ||
-  (targetPlatform === "linux" &&
-    process.platform === "linux" &&
-    !hasBundledLinuxRuntimeLibs(mpvRuntimeLibsDir));
+    process.env.NIRA_USE_SYSTEM_MPV === "1" ||
+    (targetPlatform === "linux" &&
+        process.platform === "linux" &&
+        !hasBundledLinuxRuntimeLibs(mpvRuntimeLibsDir));
 
 if (isDevOrBuild) {
   if (!hasExecutableOnPath("cargo")) {
@@ -437,6 +447,10 @@ if (isDevOrBuild) {
       console.error(`[ERROR] Missing Windows runtime libs directory: ${mpvRuntimeLibsDir}`);
       console.error("[ERROR] Run: pnpm setup:libs:win");
       process.exit(1);
+    }
+
+    if (targetPlatform === "linux" && !existsSync(tauriRuntimeLinuxConfigPath)) {
+      runNodeScriptOrExit([syncScript, "--platform", "linux"]);
     }
 
     const syncArgs = [syncScript, "--platform", targetPlatform, "--check"];
@@ -483,11 +497,11 @@ if (isDevOrBuild) {
 }
 
 if (
-  isDevOrBuild &&
-  targetPlatform === "darwin" &&
-  process.platform === "darwin" &&
-  !useSystemMpv &&
-  !hasUserConfigArg(tauriArgs)
+    isDevOrBuild &&
+    targetPlatform === "darwin" &&
+    process.platform === "darwin" &&
+    !useSystemMpv &&
+    !hasUserConfigArg(tauriArgs)
 ) {
   if (!existsSync(tauriRuntimeMacConfigPath)) {
     console.error(`[ERROR] Missing macOS runtime config: ${tauriRuntimeMacConfigPath}`);
@@ -495,6 +509,22 @@ if (
     process.exit(1);
   }
   tauriArgs.push("--config", tauriRuntimeMacConfigPath);
+} else if (
+    tauriSubcommand === "build" &&
+    targetPlatform === "linux" &&
+    process.platform === "linux" &&
+    !hasUserConfigArg(tauriArgs)
+) {
+  if (useSystemMpv && existsSync(tauriSystemMpvLinuxConfigPath)) {
+    tauriArgs.push("--config", tauriSystemMpvLinuxConfigPath);
+  } else if (!useSystemMpv) {
+    if (!existsSync(tauriRuntimeLinuxConfigPath)) {
+      console.error(`[ERROR] Missing Linux runtime config: ${tauriRuntimeLinuxConfigPath}`);
+      console.error("[ERROR] Run: pnpm sync:runtime:linux");
+      process.exit(1);
+    }
+    tauriArgs.push("--config", tauriRuntimeLinuxConfigPath);
+  }
 }
 
 if (isCrossCompilingWindows && tauriSubcommand === "build") {
@@ -545,20 +575,20 @@ function cleanupTempWrapper() {
 }
 
 if (
-  process.platform === "linux" &&
-  isCrossCompilingWindows &&
-  makensisProbeResult?.needsX86TargetOverride &&
-  makensisProbeResult?.path
+    process.platform === "linux" &&
+    isCrossCompilingWindows &&
+    makensisProbeResult?.needsX86TargetOverride &&
+    makensisProbeResult?.path
 ) {
   tempWrapperDir = createMakensisWrapperDir(makensisProbeResult.path);
   prependEnvPath("PATH", [tempWrapperDir]);
   console.log(
-    "[INFO] Injected temporary `makensis -X \"Target x86-unicode\"` shim for Arch NSIS build."
+      "[INFO] Injected temporary `makensis -X \"Target x86-unicode\"` shim for Arch NSIS build."
   );
 }
 
-if (isDev && existsSync(runtimeLibsDir)) {
-  if (targetPlatform === "darwin" && process.platform === "darwin") {
+if (isDevOrBuild && existsSync(runtimeLibsDir)) {
+  if (isDev && targetPlatform === "darwin" && process.platform === "darwin") {
     const extra = [runtimeLibsDir];
     if (existsSync(mpvRuntimeLibsDir)) {
       extra.push(mpvRuntimeLibsDir);
@@ -581,19 +611,23 @@ if (isDev && existsSync(runtimeLibsDir)) {
       const vkDriverFiles = childEnv.VK_DRIVER_FILES;
       const vkIcdFilenames = childEnv.VK_ICD_FILENAMES;
       childEnv.VK_DRIVER_FILES = vkDriverFiles
-        ? `${dedupedIcdList}${delimiter}${vkDriverFiles}`
-        : dedupedIcdList;
+          ? `${dedupedIcdList}${delimiter}${vkDriverFiles}`
+          : dedupedIcdList;
       childEnv.VK_ICD_FILENAMES = vkIcdFilenames
-        ? `${dedupedIcdList}${delimiter}${vkIcdFilenames}`
-        : dedupedIcdList;
+          ? `${dedupedIcdList}${delimiter}${vkIcdFilenames}`
+          : dedupedIcdList;
     }
   } else if (targetPlatform === "linux" && process.platform === "linux" && !useSystemMpv) {
-    const extra = [runtimeLibsDir];
+    const profile = tauriSubcommand === "build" && !tauriArgs.includes("--debug") ? "release" : "debug";
+    const profileDir = targetTriple
+        ? resolve(projectRoot, "src-tauri", "target", targetTriple, profile)
+        : resolve(projectRoot, "src-tauri", "target", profile);
+    const extra = [profileDir, runtimeLibsDir];
     if (existsSync(mpvRuntimeLibsDir)) {
       extra.push(mpvRuntimeLibsDir);
     }
     prependEnvPath("LD_LIBRARY_PATH", extra);
-  } else if (targetPlatform === "win32" && process.platform === "win32") {
+  } else if (isDev && targetPlatform === "win32" && process.platform === "win32") {
     const extra = [runtimeLibsDir];
     if (existsSync(mpvRuntimeLibsDir)) {
       extra.push(mpvRuntimeLibsDir);
@@ -610,15 +644,15 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 }
 
 const child =
-  process.platform === "win32"
-    ? spawn("cmd.exe", ["/d", "/s", "/c", tauriCmd, ...tauriArgs], {
-        env: childEnv,
-        stdio: "inherit",
-      })
-    : spawn(tauriCmd, tauriArgs, {
-        env: childEnv,
-        stdio: "inherit",
-      });
+    process.platform === "win32"
+        ? spawn("cmd.exe", ["/d", "/s", "/c", tauriCmd, ...tauriArgs], {
+          env: childEnv,
+          stdio: "inherit",
+        })
+        : spawn(tauriCmd, tauriArgs, {
+          env: childEnv,
+          stdio: "inherit",
+        });
 
 child.on("error", (error) => {
   cleanupTempWrapper();

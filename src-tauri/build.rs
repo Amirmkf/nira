@@ -109,9 +109,12 @@ fn main() {
     let target_triple = env::var("TARGET").unwrap_or_default();
 
     println!("cargo:rerun-if-env-changed=NIRA_MPV_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=NIRA_USE_SYSTEM_MPV");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-changed=libs/mpv");
+
+    let use_system_mpv = env::var("NIRA_USE_SYSTEM_MPV").ok().as_deref() == Some("1");
 
     let custom_mpv_dir = env::var("NIRA_MPV_LIB_DIR")
         .ok()
@@ -131,11 +134,16 @@ fn main() {
         manifest_path.join("libs").join("mpv")
     };
 
-    let explicit_or_bundled_dir = custom_mpv_dir
-        .filter(|dir| has_bundled_mpv(&target_os, dir))
-        .or_else(|| {
-            has_bundled_mpv(&target_os, &default_mpv_lib_dir).then_some(default_mpv_lib_dir.clone())
-        });
+    let explicit_or_bundled_dir = if use_system_mpv && custom_mpv_dir.is_none() {
+        None
+    } else {
+        custom_mpv_dir
+            .filter(|dir| has_bundled_mpv(&target_os, dir))
+            .or_else(|| {
+                has_bundled_mpv(&target_os, &default_mpv_lib_dir)
+                    .then_some(default_mpv_lib_dir.clone())
+            })
+    };
 
     if let Some(mpv_lib_dir) = explicit_or_bundled_dir {
         println!("cargo:rustc-link-search=native={}", mpv_lib_dir.display());
@@ -168,6 +176,12 @@ fn main() {
                 println!("cargo:rustc-link-lib=mpv");
                 for library in ["avformat", "avcodec", "avutil", "swscale"] {
                     println!("cargo:rustc-link-lib=dylib={library}");
+                }
+                if target_os == "linux" {
+                    println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags");
+                    println!(
+                        "cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib/nira:$ORIGIN/lib:$ORIGIN"
+                    );
                 }
             }
         }

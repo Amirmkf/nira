@@ -23,6 +23,7 @@
     "package:win:portable": "node ./scripts/package_windows_portable.mjs --no-target --profile release --include-nsis",
     "build": "node ./scripts/sync_version.mjs && tsc && vite build",
     "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit",
     "check:playback-navigation": "node ./scripts/check_playback_navigation.mjs",
     "check:playlist-source-workflows": "node ./scripts/check_playlist_source_workflows.mjs",
     "check:core-client-contract": "node ./scripts/check_core_client_contract.mjs",

@@ -23,6 +23,11 @@ runs:
           curl \
           wget \
           file \
+          git \
+          xz-utils \
+          meson \
+          ninja-build \
+          python3-jinja2 \
           libssl-dev \
           libglib2.0-dev \
           libgtk-3-dev \
@@ -30,14 +35,35 @@ runs:
           librsvg2-dev \
           pkg-config \
           libwebkit2gtk-4.1-dev \
-          libmpv-dev \
-          libavformat-dev \
-          libavcodec-dev \
-          libavutil-dev \
-          libswscale-dev \
+          libvulkan-dev \
+          libshaderc-dev \
+          libwayland-dev \
+          libx11-dev \
+          libxext-dev \
+          libxrandr-dev \
+          libxpresent-dev \
+          libxscrnsaver-dev \
+          libegl-dev \
+          libgl-dev \
+          libgbm-dev \
+          libdrm-dev \
+          libva-dev \
+          libvdpau-dev \
+          libass-dev \
+          libuchardet-dev \
+          libzimg-dev \
+          liblcms2-dev \
+          libbluray-dev \
+          libdvdnav-dev \
+          libdvdread-dev \
+          libpulse-dev \
+          libasound2-dev \
+          libpipewire-0.3-dev \
           libsmbclient-dev \
           patchelf \
           rpm \
+          rpm2cpio \
+          cpio \
           "$FUSE_PKG" \
           squashfs-tools \
           xdg-utils \
@@ -55,20 +81,28 @@ runs:
         workspaces: src-tauri -> target
         key: linux-${{ runner.arch }}
 
-    - name: Prepare runtime libs
+    - name: Cache Linux bundled media stack
+      id: cache-linux-media
+      uses: actions/cache@v4
+      with:
+        path: |
+          src-tauri/libs/mpv
+          src-tauri/libs/runtime-libs.linux.json
+          src-tauri/tauri.runtime.linux.json
+        key: linux-media-${{ runner.os }}-${{ runner.arch }}-mpv-v0.42.0-placebo-v7.387.0-ffmpeg-n8-v3
+
+    - name: Prepare runtime libs (FFmpeg 8 + mpv 0.42.0)
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github_token }}
-        NIRA_USE_SYSTEM_MPV: "1"
       run: |
         set -euo pipefail
-        MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || true)"
-        if [ -n "$MULTIARCH" ]; then
-          export PKG_CONFIG_PATH="/usr/lib/${MULTIARCH}/pkgconfig:/usr/lib/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+        if [ -e "src-tauri/libs/mpv/libmpv.so.2" ]; then
+          echo "[INFO] Using cached Linux media stack under src-tauri/libs/mpv"
+          node ./scripts/sync_runtime_libs.mjs --platform linux
         else
-          export PKG_CONFIG_PATH="/usr/lib/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
+          pnpm setup:libs
         fi
-        pnpm setup:libs
 
     - name: Cache Tauri bundler tools
       uses: actions/cache@v4
@@ -79,7 +113,6 @@ runs:
     - name: Build Linux bundles (Wayland)
       shell: bash
       env:
-        NIRA_USE_SYSTEM_MPV: "1"
         APPIMAGE_EXTRACT_AND_RUN: "1"
         NO_APPSTREAM: "1"
         NO_STRIP: "1"
@@ -93,7 +126,7 @@ runs:
         else
           export PKG_CONFIG_PATH="/usr/lib/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
         fi
-        export LD_LIBRARY_PATH="${PWD}/src-tauri/target/release:${LD_LIBRARY_PATH:-}"
+        export LD_LIBRARY_PATH="${PWD}/src-tauri/target/release:${PWD}/src-tauri/libs/mpv:${LD_LIBRARY_PATH:-}"
         set +e
         pnpm bundle:linux:release 2>&1 | tee /tmp/tauri-linux-bundle.log
         status=${PIPESTATUS[0]}

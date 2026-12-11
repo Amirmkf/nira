@@ -155,34 +155,22 @@ Download installers and portable archives from the [releases page](https://githu
 | :--- | :--- | :--- |
 | 🍎 **macOS** | 13+, Apple silicon & Intel | `.dmg` — drag `Nira.app` into Applications |
 | 🪟 **Windows** | x64 & ARM64 | NSIS Setup or Portable archive |
-| 🐧 **Linux** | x64 & ARM64 | `.deb`, `.rpm` or AppImage |
+| 🐧 **Linux** | x64 & ARM64 | `.deb`, `.rpm`, AppImage, or `.tar.gz` archive |
 
 > [!NOTE]
 > Linux builds target **Wayland** sessions (tested on Ubuntu and Fedora Wayland); pure `X11` sessions are not supported.
 
 ### Linux packages (`.deb` / `.rpm`)
 
-Both packages declare their runtime libraries, so the package manager installs them for you — install with `apt`/`dnf` rather than `dpkg -i`/`rpm -i`, which only report what is missing:
-
-| Package | Declared dependencies |
-| :--- | :--- |
-| `.deb` | `libmpv2`, `libavformat60`, `libavcodec60`, `libavutil58`, `libswscale7` |
-| `.rpm` | `mpv-libs`, `ffmpeg-libs` *(both from RPM Fusion)* |
+Official Linux release packages (`.deb`, `.rpm`, `.AppImage`, and standalone `.tar.gz` archives) bundle **mpv 0.42.0** and **FFmpeg 8** privately under `/usr/lib/nira/` (or `./lib/` in the portable archive), so you do not need matching host `libavformat` SONAMEs or RPM Fusion enabled:
 
 ```bash
-# Debian / Ubuntu — apt resolves the dependencies
+# Debian / Ubuntu (24.04+ / glibc >= 2.39)
 sudo apt install ./Nira-*.deb
 
-# Fedora — enable RPM Fusion first (mpv-libs and ffmpeg-libs live there), then install;
-# --allowerasing replaces Fedora's ffmpeg-free libraries with the full ones
-sudo dnf install \
-  https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm \
-  https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-$(rpm -E %fedora).noarch.rpm
-sudo dnf install --allowerasing ./Nira-*.rpm
+# Fedora / RPM-based distros (glibc >= 2.39)
+sudo dnf install ./Nira-*.rpm
 ```
-
-> [!NOTE]
-> The `.deb` dependency names are the FFmpeg 6 / `libmpv2` sonames, so they resolve on Ubuntu 24.04+ and Debian 13. On releases that still ship FFmpeg 5 (Ubuntu 22.04, Debian 12) `apt` reports `libavformat60` and friends as unsatisfiable — build that distro's package from source instead (see [Development](#development)).
 
 Homebrew cask and winget packages are published for upstream Soia only, so this fork ships GitHub Releases; use the [Development](#development) commands to build the bundles yourself.
 
@@ -280,18 +268,23 @@ MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles a
 
 #### Linux (Wayland)
 
-Ubuntu / Debian — development headers plus the tools `pnpm bundle:linux:release` uses to build `.deb`, `.rpm` and AppImage:
+Ubuntu / Debian — build dependencies plus the tools `pnpm setup:libs` and `pnpm bundle:linux:release` use to compile `libplacebo` + `mpv v0.42.0` against FFmpeg 8 and package `.deb`, `.rpm`, and AppImage:
 
 ```bash
 sudo apt update
 sudo apt install -y \
-    build-essential curl wget file \
+    build-essential curl wget file git xz-utils \
+    meson ninja-build python3-jinja2 \
     libssl-dev libglib2.0-dev libgtk-3-dev \
     libayatana-appindicator3-dev librsvg2-dev pkg-config \
-    libwebkit2gtk-4.1-dev libmpv-dev \
-    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
-    libsmbclient-dev patchelf rpm libfuse2t64 squashfs-tools \
-    xdg-utils desktop-file-utils
+    libwebkit2gtk-4.1-dev libvulkan-dev libshaderc-dev \
+    libwayland-dev libx11-dev libxext-dev libxrandr-dev \
+    libxpresent-dev libxscrnsaver-dev libegl-dev libgl-dev \
+    libgbm-dev libdrm-dev libva-dev libvdpau-dev libass-dev \
+    libuchardet-dev libzimg-dev liblcms2-dev libbluray-dev \
+    libdvdnav-dev libdvdread-dev libpulse-dev libasound2-dev \
+    libpipewire-0.3-dev libsmbclient-dev patchelf rpm rpm2cpio \
+    cpio libfuse2t64 squashfs-tools xdg-utils desktop-file-utils
 ```
 
 Use `libfuse2` instead of `libfuse2t64` on releases older than Ubuntu 24.04.
@@ -299,26 +292,33 @@ Use `libfuse2` instead of `libfuse2t64` on releases older than Ubuntu 24.04.
 Arch / CachyOS:
 
 ```bash
-sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 librsvg \
-    libayatana-appindicator mpv ffmpeg smbclient patchelf rpm fuse2 \
-    squashfs-tools xdg-utils desktop-file-utils
+sudo pacman -S --needed base-devel git meson ninja python-jinja pkgconf \
+    gtk3 webkit2gtk-4.1 librsvg libayatana-appindicator vulkan-headers \
+    shaderc libass uchardet zimg lcms2 libbluray libdvdnav libdvdread \
+    smbclient patchelf rpm-tools cpio fuse2 squashfs-tools xdg-utils desktop-file-utils
 ```
 
 Fedora:
 
 ```bash
-sudo dnf install gcc gcc-c++ make pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel \
-    librsvg2-devel libappindicator-gtk3-devel mpv-libs-devel ffmpeg-free-devel \
-    libsmbclient-devel patchelf rpm fuse squashfs-tools xdg-utils desktop-file-utils
+sudo dnf install gcc gcc-c++ make git meson ninja-build python3-jinja2 \
+    pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel librsvg2-devel \
+    libappindicator-gtk3-devel vulkan-loader-devel libshaderc-devel \
+    wayland-devel libX11-devel libXext-devel libXrandr-devel libXpresent-devel \
+    libXScrnSaver-devel mesa-libEGL-devel mesa-libGL-devel mesa-libgbm-devel \
+    libdrm-devel libva-devel libvdpau-devel libass-devel uchardet-devel \
+    zimg-devel lcms2-devel libbluray-devel libdvdnav-devel libdvdread-devel \
+    pulseaudio-libs-devel alsa-lib-devel pipewire-devel libsmbclient-devel \
+    patchelf rpm-build cpio fuse squashfs-tools xdg-utils desktop-file-utils
 ```
 
-Then verify the runtime libraries:
+Then prepare the bundled Linux media stack (`src-tauri/libs/mpv`):
 
 ```bash
 pnpm setup:libs
 ```
 
-`pnpm setup:libs` looks for `mpv`, `libavformat`, `libavcodec`, `libavutil` and `libswscale` through `pkg-config` and links the distro libraries; `NIRA_USE_SYSTEM_MPV=1` skips the bundled-library steps explicitly.
+`pnpm setup:libs` downloads FFmpeg 8 GPL-shared, builds static `libplacebo` and `mpv v0.42.0`, and stages the runtime `.so` files into `src-tauri/libs/mpv`. To opt out and link against your distro's `libmpv-dev` / `libav*-dev` packages instead, set `NIRA_USE_SYSTEM_MPV=1`.
 
 #### Windows (x64 & ARM64)
 
@@ -416,20 +416,21 @@ Prebuilt macOS releases are not yet signed with an Apple Developer ID certificat
 <details>
   <summary><strong>Linux build dependencies & system <code>libmpv</code> vs bundled libs</strong></summary>
 
-Install the required Ubuntu/Debian development packages:
+Install the required Ubuntu/Debian build packages (plus `libmpv-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev` if opting into `NIRA_USE_SYSTEM_MPV=1`):
 
 ```bash
 sudo apt update
 sudo apt install -y \
-    build-essential curl wget file \
+    build-essential curl wget file git xz-utils \
+    meson ninja-build python3-jinja2 \
     libssl-dev libglib2.0-dev libgtk-3-dev \
     libayatana-appindicator3-dev librsvg2-dev pkg-config \
-    libwebkit2gtk-4.1-dev libmpv-dev \
-    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
-    libsmbclient-dev patchelf squashfs-tools xdg-utils desktop-file-utils
+    libwebkit2gtk-4.1-dev libsmbclient-dev patchelf rpm rpm2cpio cpio \
+    squashfs-tools xdg-utils desktop-file-utils
 ```
 
-- When system `libmpv` and FFmpeg dev packages are installed (detectable via `pkg-config`), Nira uses them automatically on Linux (`NIRA_USE_SYSTEM_MPV=1` skips bundled runtime library steps).
+- By default on Linux, `pnpm setup:libs` downloads FFmpeg 8 GPL-shared and builds `libplacebo` + `mpv v0.42.0` into `src-tauri/libs/mpv`, which `.deb`, `.rpm`, `AppImage`, and `.tar.gz` bundles ship privately under `/usr/lib/nira/` (or `./lib/`).
+- Set `NIRA_USE_SYSTEM_MPV=1` to skip the bundled media stack and link against system `libmpv-dev` / `libav*-dev` packages via `pkg-config` instead.
 - Bundled macOS and Windows runtime libraries are stock upstream mpv builds (Homebrew `mpv` on macOS, the mpv-winbuild releases on Windows), so no modified mpv fork or extra native helper library has to be built.
 - To build against a custom or bundled `mpv` directory instead:
 

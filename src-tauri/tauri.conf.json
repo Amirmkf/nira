@@ -44,19 +44,10 @@
     },
     "linux": {
       "deb": {
-        "depends": [
-          "libmpv2",
-          "libavformat60",
-          "libavcodec60",
-          "libavutil58",
-          "libswscale7"
-        ]
+        "depends": []
       },
       "rpm": {
-        "depends": [
-          "mpv-libs",
-          "ffmpeg-libs"
-        ]
+        "depends": []
       }
     }
   },

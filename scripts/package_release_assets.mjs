@@ -5,12 +5,18 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -21,7 +27,7 @@ const args = process.argv.slice(2);
 
 function printUsage() {
   console.log(
-    "Usage: node ./scripts/package_release_assets.mjs --platform linux|darwin --arch <arch> --label <label> [--out-dir <dir>] [--profile release|debug] [--target <triple>]"
+      "Usage: node ./scripts/package_release_assets.mjs --platform linux|darwin --arch <arch> --label <label> [--out-dir <dir>] [--profile release|debug] [--target <triple>]"
   );
 }
 
@@ -71,9 +77,9 @@ function findMacosAppBundle(macosBundleDir, productName) {
 
   if (existsSync(macosBundleDir)) {
     const appBundles = readdirSync(macosBundleDir, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && entry.name.endsWith(".app"))
-      .map((entry) => entry.name)
-      .sort((a, b) => a.localeCompare(b));
+        .filter((entry) => entry.isDirectory() && entry.name.endsWith(".app"))
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b));
     if (appBundles.length === 1) {
       return {
         appBundleName: appBundles[0],
@@ -97,62 +103,188 @@ function hasCommand(command, versionArgs) {
   return result.status === 0;
 }
 
-function readRpmDepends() {
-  const confPath = resolve(projectRoot, "src-tauri", "tauri.conf.json");
+function runCommandOrThrow(command, cmdArgs, cwd) {
+  const result = spawnSync(command, cmdArgs, { cwd, encoding: "utf8" });
+  if (result.status !== 0) {
+    const output = [result.stdout ?? "", result.stderr ?? ""].join("\n").trim();
+    throw new Error(
+        `[ERROR] Command failed (${command} ${cmdArgs.join(" ")})${output ? `:\n${output}` : ""}`
+    );
+  }
+  return result.stdout ?? "";
+}
+
+function hasBundledLinuxRuntimeLibs() {
+  if (process.env.NIRA_USE_SYSTEM_MPV === "1") return false;
+  const mpvDir = resolve(projectRoot, "src-tauri", "libs", "mpv");
+  if (!existsSync(mpvDir)) return false;
+  return ["libmpv.so", "libmpv.so.2", "libmpv.so.1"].some((name) =>
+      existsSync(resolve(mpvDir, name))
+  );
+}
+
+function readSystemMpvRpmDepends() {
+  const confPath = resolve(projectRoot, "src-tauri", "tauri.system-mpv.linux.json");
   try {
     const conf = JSON.parse(readFileSync(confPath, "utf8"));
     const depends = conf?.bundle?.linux?.rpm?.depends;
     if (!Array.isArray(depends)) return [];
     return depends
-      .filter((dep) => typeof dep === "string" && dep.trim().length > 0)
-      .map((dep) => dep.trim());
+        .filter((dep) => typeof dep === "string" && dep.trim().length > 0)
+        .map((dep) => dep.trim());
   } catch {
     return [];
   }
 }
 
-function verifyRpmRequires(rpmPath) {
-  const expected = readRpmDepends();
-  if (expected.length === 0) {
-    throw new Error(
-      `[ERROR] No bundle.linux.rpm.depends configured in src-tauri/tauri.conf.json; refusing to publish ${basename(
-        rpmPath
-      )} without runtime dependencies.`
-    );
+function readExpectedBundledLinuxLibPaths() {
+  const confPath = resolve(projectRoot, "src-tauri", "tauri.runtime.linux.json");
+  if (!existsSync(confPath)) return [];
+  try {
+    const conf = JSON.parse(readFileSync(confPath, "utf8"));
+    const files = conf?.bundle?.linux?.deb?.files;
+    if (!files || typeof files !== "object") return [];
+    return Object.keys(files);
+  } catch {
+    return [];
+  }
+}
+
+function extractDebFilePaths(dpkgDebContents) {
+  const paths = new Set();
+  for (const line of dpkgDebContents.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/\s(\.\/[^\s]+|\/[^\s]+)(?:\s+->\s+.*)?$/);
+    if (!match) continue;
+    const rawPath = match[1].replace(/^\./, "");
+    paths.add(rawPath.startsWith("/") ? rawPath : `/${rawPath}`);
+  }
+  return paths;
+}
+
+function verifyDebPackage(debPath, expectBundledMedia) {
+  if (!expectBundledMedia || !hasCommand("dpkg-deb", ["--version"])) {
+    return;
   }
 
-  if (!hasCommand("rpm", ["--version"])) {
-    throw new Error(
-      "[ERROR] The 'rpm' CLI is required to verify the RPM Requires list (install the 'rpm' package)."
-    );
-  }
-
-  const result = spawnSync("rpm", ["-qpR", rpmPath], { encoding: "utf8" });
-  if (result.status !== 0) {
-    const output = [result.stdout ?? "", result.stderr ?? ""].join("\n").trim();
-    throw new Error(
-      `[ERROR] Failed to read the Requires list of ${rpmPath}${output ? `:\n${output}` : ""}`
-    );
-  }
-
-  const requires = new Set(
-    (result.stdout ?? "")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      // Compare package names only: "mpv-libs >= 0.37" must satisfy "mpv-libs".
-      .map((line) => line.split(/\s+/)[0].toLowerCase())
+  const contents = runCommandOrThrow("dpkg-deb", ["-c", debPath]);
+  const debPaths = extractDebFilePaths(contents);
+  const hasPrivateMpv = [...debPaths].some((filePath) =>
+      /^\/usr\/lib\/nira\/libmpv\.so(\.\d+)?$/.test(filePath)
+  );
+  const hasPrivateAvformat = [...debPaths].some((filePath) =>
+      /^\/usr\/lib\/nira\/libavformat\.so\.\d+$/.test(filePath)
+  );
+  const hasLeakedSystemLib = [...debPaths].some((filePath) =>
+      /^\/usr\/lib(?:64)?\/(?:libmpv|libavformat|libavcodec|libavutil|libswscale)\.so/.test(
+          filePath
+      )
   );
 
-  const missing = expected.filter((dep) => !requires.has(dep.toLowerCase()));
-  if (missing.length > 0) {
+  if (!hasPrivateMpv || !hasPrivateAvformat) {
     throw new Error(
-      `[ERROR] ${basename(rpmPath)} is missing required dependencies: ${missing.join(", ")}\n` +
-        "Fix the bundle.linux.rpm.depends list in src-tauri/tauri.conf.json and rebuild."
+        `[ERROR] ${basename(debPath)} is missing bundled media libraries under /usr/lib/nira/.`
+    );
+  }
+  for (const expectedPath of readExpectedBundledLinuxLibPaths()) {
+    const normalized = expectedPath.startsWith("/") ? expectedPath : `/${expectedPath}`;
+    if (!debPaths.has(normalized)) {
+      throw new Error(
+          `[ERROR] ${basename(debPath)} is missing bundled runtime library: ${expectedPath}`
+      );
+    }
+  }
+  if (hasLeakedSystemLib) {
+    throw new Error(
+        `[ERROR] ${basename(debPath)} leaked media libraries into shared /usr/lib/ instead of /usr/lib/nira/.`
     );
   }
 
-  console.log(`[INFO] RPM Requires verified (${expected.length}): ${expected.join(", ")}`);
+  const dependsOut = runCommandOrThrow("dpkg-deb", ["-f", debPath, "Depends"]);
+  if (/\b(libmpv\d*|libavformat\d*|libavcodec\d*|libavutil\d*|libswscale\d*)\b/i.test(dependsOut)) {
+    throw new Error(
+        `[ERROR] ${basename(debPath)} still declares system media dependencies in Depends: ${dependsOut.trim()}`
+    );
+  }
+
+  console.log(`[INFO] DEB bundled media layout & Depends verified: ${basename(debPath)}`);
+}
+
+function verifyRpmPackage(rpmPath, expectBundledMedia) {
+  if (!hasCommand("rpm", ["--version"])) {
+    if (expectBundledMedia) {
+      console.warn(
+          `[WARN] Skipping RPM inspection for ${basename(rpmPath)} because 'rpm' CLI is not installed.`
+      );
+      return;
+    }
+    throw new Error(
+        "[ERROR] The 'rpm' CLI is required to verify the RPM package (install the 'rpm' package)."
+    );
+  }
+
+  const rawRequires = runCommandOrThrow("rpm", ["-qpR", rpmPath]);
+  const requires = rawRequires
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+
+  if (!expectBundledMedia) {
+    const expected = readSystemMpvRpmDepends();
+    const reqNames = new Set(requires.map((line) => line.split(/\s+/)[0].toLowerCase()));
+    const missing = expected.filter((dep) => !reqNames.has(dep.toLowerCase()));
+    if (missing.length > 0) {
+      throw new Error(
+          `[ERROR] ${basename(rpmPath)} is missing required system dependencies: ${missing.join(", ")}`
+      );
+    }
+    console.log(`[INFO] RPM system Requires verified (${expected.length}): ${expected.join(", ")}`);
+    return;
+  }
+
+  const filesOut = runCommandOrThrow("rpm", ["-qpl", rpmPath]);
+  const fileLines = new Set(filesOut.split(/\r?\n/).map((line) => line.trim()));
+  const hasPrivateMpv = [...fileLines].some((line) =>
+      /^\/usr\/lib\/nira\/libmpv\.so(\.\d+)?$/.test(line)
+  );
+  const hasPrivateAvformat = [...fileLines].some((line) =>
+      /^\/usr\/lib\/nira\/libavformat\.so\.\d+$/.test(line)
+  );
+  const hasLeakedSystemLib = [...fileLines].some((line) =>
+      /^\/usr\/lib(?:64)?\/(?:libmpv|libavformat|libavcodec|libavutil|libswscale)\.so/.test(line)
+  );
+
+  if (!hasPrivateMpv || !hasPrivateAvformat) {
+    throw new Error(
+        `[ERROR] ${basename(rpmPath)} is missing bundled media libraries under /usr/lib/nira/.`
+    );
+  }
+  for (const expectedPath of readExpectedBundledLinuxLibPaths()) {
+    if (!fileLines.has(expectedPath)) {
+      throw new Error(
+          `[ERROR] ${basename(rpmPath)} is missing bundled runtime library: ${expectedPath}`
+      );
+    }
+  }
+  if (hasLeakedSystemLib) {
+    throw new Error(
+        `[ERROR] ${basename(rpmPath)} leaked media libraries into shared /usr/lib/.`
+    );
+  }
+
+  const forbiddenRequire = requires.find((req) =>
+      /^(?:mpv-libs|ffmpeg-libs|libmpv\.so|libavformat\.so|libavcodec\.so|libavutil\.so|libswscale\.so)/i.test(
+          req
+      )
+  );
+  if (forbiddenRequire) {
+    throw new Error(
+        `[ERROR] ${basename(rpmPath)} still requires unbundled media dependency: ${forbiddenRequire}`
+    );
+  }
+
+  console.log(`[INFO] RPM bundled media layout & Requires verified: ${basename(rpmPath)}`);
 }
 
 function findLinuxBinary(profileDir, productName) {
@@ -170,10 +302,73 @@ function findLinuxBinary(profileDir, productName) {
   }
 
   throw new Error(
-    `[ERROR] Standalone Linux executable not found in ${profileDir} (looked for ${candidates.join(
-      ", "
-    )}).`
+      `[ERROR] Standalone Linux executable not found in ${profileDir} (looked for ${candidates.join(
+          ", "
+      )}).`
   );
+}
+
+function packageLinuxStandaloneArchive(binarySource, outDir, archiveBaseName, expectBundledMedia) {
+  const archivePath = resolve(outDir, `${archiveBaseName}.tar.gz`);
+  const tempRoot = mkdtempSync(resolve(tmpdir(), "nira-linux-tar-"));
+  const stagingRoot = resolve(tempRoot, archiveBaseName);
+  mkdirSync(stagingRoot, { recursive: true });
+
+  try {
+    const targetBinName = basename(binarySource);
+    const stagedBinary = resolve(stagingRoot, targetBinName);
+    copyFileSync(binarySource, stagedBinary);
+    chmodSync(stagedBinary, 0o755);
+
+    if (expectBundledMedia) {
+      const manifestPath = resolve(projectRoot, "src-tauri", "libs", "runtime-libs.linux.json");
+      if (!existsSync(manifestPath)) {
+        throw new Error(`[ERROR] Runtime manifest not found: ${manifestPath}`);
+      }
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+      const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
+      const stagedLibDir = resolve(stagingRoot, "lib");
+      mkdirSync(stagedLibDir, { recursive: true });
+
+      for (const relativeEntry of entries) {
+        const source = resolve(projectRoot, "src-tauri", relativeEntry);
+        const stats = lstatSync(source);
+        const dest = resolve(stagedLibDir, basename(relativeEntry));
+        rmSync(dest, { force: true });
+        if (stats.isSymbolicLink()) {
+          symlinkSync(basename(readlinkSync(source)), dest);
+        } else {
+          copyFileSync(source, dest);
+          chmodSync(dest, 0o755);
+        }
+      }
+
+      if (hasCommand("patchelf", ["--version"])) {
+        runCommandOrThrow("patchelf", [
+          "--set-rpath",
+          "$ORIGIN/../lib/nira:$ORIGIN/lib:$ORIGIN",
+          "--force-rpath",
+          stagedBinary,
+        ]);
+      }
+    }
+
+    runCommandOrThrow("tar", [
+      "-czf",
+      archivePath,
+      "--numeric-owner",
+      "--owner=0",
+      "--group=0",
+      "-C",
+      tempRoot,
+      archiveBaseName,
+    ]);
+    writeSha256File(archivePath);
+    console.log(`[INFO] Packaged Linux standalone archive: ${archivePath}`);
+    return archivePath;
+  } finally {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 }
 
 function findSingleFile(dir, predicate, description) {
@@ -181,14 +376,14 @@ function findSingleFile(dir, predicate, description) {
     throw new Error(`[ERROR] Missing bundle directory for ${description}: ${dir}`);
   }
   const matches = readdirSync(dir, { withFileTypes: true })
-    .filter((entry) => entry.isFile() && predicate(entry.name))
-    .map((entry) => resolve(dir, entry.name))
-    .sort((a, b) => a.localeCompare(b));
+      .filter((entry) => entry.isFile() && predicate(entry.name))
+      .map((entry) => resolve(dir, entry.name))
+      .sort((a, b) => a.localeCompare(b));
 
   if (matches.length !== 1) {
     const list = matches.length > 0 ? `\n${matches.join("\n")}` : "";
     throw new Error(
-      `[ERROR] Expected exactly one ${description} in ${dir}, found ${matches.length}.${list}`
+        `[ERROR] Expected exactly one ${description} in ${dir}, found ${matches.length}.${list}`
     );
   }
   return matches[0];
@@ -218,38 +413,41 @@ if (!["debug", "release"].includes(profile)) {
 }
 
 const bundleRoot = targetTriple
-  ? resolve(projectRoot, "src-tauri", "target", targetTriple, profile, "bundle")
-  : resolve(projectRoot, "src-tauri", "target", profile, "bundle");
+    ? resolve(projectRoot, "src-tauri", "target", targetTriple, profile, "bundle")
+    : resolve(projectRoot, "src-tauri", "target", profile, "bundle");
 
 mkdirSync(outDir, { recursive: true });
 
 try {
   if (platform === "linux") {
+    const expectBundledMedia = hasBundledLinuxRuntimeLibs();
+
     const debSource = findSingleFile(
-      resolve(bundleRoot, "deb"),
-      (name) => name.endsWith(".deb"),
-      ".deb package"
+        resolve(bundleRoot, "deb"),
+        (name) => name.endsWith(".deb"),
+        ".deb package"
     );
     const debTarget = resolve(outDir, `${productName}-${label}-Linux-${arch}-wayland.deb`);
     copyFileSync(debSource, debTarget);
+    verifyDebPackage(debTarget, expectBundledMedia);
     writeSha256File(debTarget);
     console.log(`[INFO] Packaged Linux DEB: ${debTarget}`);
 
     const rpmSource = findSingleFile(
-      resolve(bundleRoot, "rpm"),
-      (name) => name.endsWith(".rpm"),
-      ".rpm package"
+        resolve(bundleRoot, "rpm"),
+        (name) => name.endsWith(".rpm"),
+        ".rpm package"
     );
     const rpmTarget = resolve(outDir, `${productName}-${label}-Linux-${arch}-wayland.rpm`);
     copyFileSync(rpmSource, rpmTarget);
-    verifyRpmRequires(rpmTarget);
+    verifyRpmPackage(rpmTarget, expectBundledMedia);
     writeSha256File(rpmTarget);
     console.log(`[INFO] Packaged Linux RPM: ${rpmTarget}`);
 
     const appImageSource = findSingleFile(
-      resolve(bundleRoot, "appimage"),
-      (name) => name.endsWith(".AppImage") || name.endsWith(".appimage"),
-      "AppImage"
+        resolve(bundleRoot, "appimage"),
+        (name) => name.endsWith(".AppImage") || name.endsWith(".appimage"),
+        "AppImage"
     );
     const appImageTarget = resolve(outDir, `${productName}-${label}-Linux-${arch}-wayland.AppImage`);
     copyFileSync(appImageSource, appImageTarget);
@@ -257,19 +455,16 @@ try {
     console.log(`[INFO] Packaged Linux AppImage: ${appImageTarget}`);
 
     const profileDir = targetTriple
-      ? resolve(projectRoot, "src-tauri", "target", targetTriple, profile)
-      : resolve(projectRoot, "src-tauri", "target", profile);
+        ? resolve(projectRoot, "src-tauri", "target", targetTriple, profile)
+        : resolve(projectRoot, "src-tauri", "target", profile);
     const binarySource = findLinuxBinary(profileDir, productName);
-    const binaryTarget = resolve(outDir, `${productName}-${label}-Linux-${arch}-wayland.bin`);
-    copyFileSync(binarySource, binaryTarget);
-    chmodSync(binaryTarget, 0o755);
-    writeSha256File(binaryTarget);
-    console.log(`[INFO] Packaged Linux binary: ${binaryTarget}`);
+    const archiveBaseName = `${productName}-${label}-Linux-${arch}-wayland`;
+    packageLinuxStandaloneArchive(binarySource, outDir, archiveBaseName, expectBundledMedia);
   } else if (platform === "darwin") {
     const dmgSource = findSingleFile(
-      resolve(bundleRoot, "dmg"),
-      (name) => name.endsWith(".dmg"),
-      ".dmg bundle"
+        resolve(bundleRoot, "dmg"),
+        (name) => name.endsWith(".dmg"),
+        ".dmg bundle"
     );
     const dmgTarget = resolve(outDir, `${productName}-${label}-macOS-${arch}.dmg`);
     copyFileSync(dmgSource, dmgTarget);

@@ -1,5 +1,14 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync, copyFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
 import { dirname, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -58,9 +67,9 @@ const manifestPath = resolve(projectRoot, "src-tauri", "libs", `runtime-libs.${p
 if (!existsSync(manifestPath)) {
   console.error(`[ERROR] Runtime manifest not found: ${manifestPath}`);
   console.error(
-    `[ERROR] Generate it with: node ./scripts/sync_runtime_libs.mjs --platform ${platform}${
-      targetTriple ? ` --target ${targetTriple}` : ""
-    }`
+      `[ERROR] Generate it with: node ./scripts/sync_runtime_libs.mjs --platform ${platform}${
+          targetTriple ? ` --target ${targetTriple}` : ""
+      }`
   );
   process.exit(1);
 }
@@ -74,26 +83,34 @@ if (entries.length === 0) {
 
 const effectiveProfile = mode === "dev" ? "debug" : profile;
 const destinationDir = targetTriple
-  ? resolve(projectRoot, "src-tauri", "target", targetTriple, effectiveProfile)
-  : resolve(projectRoot, "src-tauri", "target", effectiveProfile);
+    ? resolve(projectRoot, "src-tauri", "target", targetTriple, effectiveProfile)
+    : resolve(projectRoot, "src-tauri", "target", effectiveProfile);
 
 mkdirSync(destinationDir, { recursive: true });
 
 let copied = 0;
 for (const relativePath of entries) {
   const source = resolve(projectRoot, "src-tauri", relativePath);
-  if (!existsSync(source)) {
+  let stats;
+  try {
+    stats = lstatSync(source);
+  } catch {
     console.error(`[ERROR] Missing runtime lib referenced in manifest: ${relativePath}`);
     process.exit(1);
   }
 
   const target = resolve(destinationDir, basename(relativePath));
-  copyFileSync(source, target);
+  rmSync(target, { force: true });
+  if (stats.isSymbolicLink()) {
+    symlinkSync(readlinkSync(source), target);
+  } else {
+    copyFileSync(source, target);
+  }
   copied += 1;
 }
 
 console.log(
-  `[INFO] Applied runtime libs (${platform}, ${mode}, ${effectiveProfile}${
-    targetTriple ? `, ${targetTriple}` : ""
-  }): ${copied} -> ${destinationDir}`
+    `[INFO] Applied runtime libs (${platform}, ${mode}, ${effectiveProfile}${
+        targetTriple ? `, ${targetTriple}` : ""
+    }): ${copied} -> ${destinationDir}`
 );
