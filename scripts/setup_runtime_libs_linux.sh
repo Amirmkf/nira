@@ -487,8 +487,8 @@ check_build_tools() {
     echo "[ERROR] Missing Linux media stack build tools: ${missing[*]}" >&2
     echo "[ERROR] On Ubuntu/Debian install:" >&2
     echo "        sudo apt-get install -y build-essential curl git xz-utils meson ninja-build pkg-config patchelf python3-jinja2 \\" >&2
-    echo "          libvulkan-dev libshaderc-dev libwayland-dev libx11-dev libxext-dev libxrandr-dev libxpresent-dev libxscrnsaver-dev \\" >&2
-    echo "          libegl-dev libgl-dev libgbm-dev libdrm-dev libva-dev libvdpau-dev libass-dev libuchardet-dev libzimg-dev liblcms2-dev \\" >&2
+    echo "          libvulkan-dev libshaderc-dev libwayland-dev libx11-dev libxext-dev libxrandr-dev libxpresent-dev libxss-dev \\" >&2
+    echo "          libegl-dev libgl-dev libgbm-dev libdrm-dev libdisplay-info-dev libva-dev libvdpau-dev libass-dev libuchardet-dev libzimg-dev liblcms2-dev \\" >&2
     echo "          libbluray-dev libdvdnav-dev libdvdread-dev libpulse-dev libasound2-dev libpipewire-0.3-dev" >&2
     exit 1
   fi

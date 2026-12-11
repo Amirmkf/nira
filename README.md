@@ -279,8 +279,8 @@ sudo apt install -y \
     libayatana-appindicator3-dev librsvg2-dev pkg-config \
     libwebkit2gtk-4.1-dev libvulkan-dev libshaderc-dev \
     libwayland-dev libx11-dev libxext-dev libxrandr-dev \
-    libxpresent-dev libxscrnsaver-dev libegl-dev libgl-dev \
-    libgbm-dev libdrm-dev libva-dev libvdpau-dev libass-dev \
+    libxpresent-dev libxss-dev libegl-dev libgl-dev \
+    libgbm-dev libdrm-dev libdisplay-info-dev libva-dev libvdpau-dev libass-dev \
     libuchardet-dev libzimg-dev liblcms2-dev libbluray-dev \
     libdvdnav-dev libdvdread-dev libpulse-dev libasound2-dev \
     libpipewire-0.3-dev libsmbclient-dev patchelf rpm rpm2cpio \
