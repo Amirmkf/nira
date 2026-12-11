@@ -29,6 +29,9 @@ function printUsage() {
   console.log(
       "Usage: node ./scripts/package_release_assets.mjs --platform linux|darwin --arch <arch> --label <label> [--out-dir <dir>] [--profile release|debug] [--target <triple>]"
   );
+  console.log(
+      "Linux output: .deb, .pkg.tar.zst (Arch), .rpm, .AppImage and a .tar.gz archive."
+  );
 }
 
 if (args.includes("--help") || args.includes("-h")) {
@@ -432,6 +435,23 @@ try {
     verifyDebPackage(debTarget, expectBundledMedia);
     writeSha256File(debTarget);
     console.log(`[INFO] Packaged Linux DEB: ${debTarget}`);
+
+    const archPkgArgs = [
+      resolve(scriptDir, "package_arch_pkg.mjs"),
+      "--deb",
+      debTarget,
+      "--arch",
+      arch,
+      "--label",
+      label,
+      "--out-dir",
+      outDir,
+    ];
+    if (targetTriple) {
+      archPkgArgs.push("--target", targetTriple);
+      archPkgArgs.push("--profile", profile);
+    }
+    runCommandOrThrow(process.execPath, archPkgArgs, projectRoot);
 
     const rpmSource = findSingleFile(
         resolve(bundleRoot, "rpm"),

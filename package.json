@@ -21,6 +21,7 @@
     "bundle:win:release": "node ./scripts/run_tauri.mjs build --bundles nsis && node ./scripts/bundle_runtime_libs_windows.mjs --profile release",
     "bundle:win:cross": "node ./scripts/run_tauri.mjs build --target x86_64-pc-windows-msvc --bundles nsis && node ./scripts/bundle_runtime_libs_windows.mjs --target x86_64-pc-windows-msvc --profile release && node ./scripts/package_windows_portable.mjs --target x86_64-pc-windows-msvc --profile release --include-nsis",
     "package:win:portable": "node ./scripts/package_windows_portable.mjs --no-target --profile release --include-nsis",
+    "package:linux:arch": "node ./scripts/package_arch_pkg.mjs",
     "build": "node ./scripts/sync_version.mjs && tsc && vite build",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",

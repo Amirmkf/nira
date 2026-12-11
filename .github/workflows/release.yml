@@ -219,6 +219,7 @@ jobs:
             --label "$TAG" \
             --out-dir release
           pnpm tauri signer sign "release/Nira-${TAG}-Linux-${{ matrix.package_arch }}-wayland.deb"
+          pnpm tauri signer sign "release/Nira-${TAG}-Linux-${{ matrix.package_arch }}-wayland.pkg.tar.zst"
           pnpm tauri signer sign "release/Nira-${TAG}-Linux-${{ matrix.package_arch }}-wayland.AppImage"
 
       - name: Upload build artifact
@@ -343,9 +344,11 @@ jobs:
           LINUX_X64_DEB="Nira-${TAG}-Linux-x64-wayland.deb"
           LINUX_X64_RPM="Nira-${TAG}-Linux-x64-wayland.rpm"
           LINUX_X64_APPIMAGE="Nira-${TAG}-Linux-x64-wayland.AppImage"
+          LINUX_X64_ARCH_PKG="Nira-${TAG}-Linux-x64-wayland.pkg.tar.zst"
           LINUX_ARM_DEB="Nira-${TAG}-Linux-arm64-wayland.deb"
           LINUX_ARM_RPM="Nira-${TAG}-Linux-arm64-wayland.rpm"
           LINUX_ARM_APPIMAGE="Nira-${TAG}-Linux-arm64-wayland.AppImage"
+          LINUX_ARM_ARCH_PKG="Nira-${TAG}-Linux-arm64-wayland.pkg.tar.zst"
           LINUX_X64_ARCHIVE="Nira-${TAG}-Linux-x64-wayland.tar.gz"
           LINUX_ARM_ARCHIVE="Nira-${TAG}-Linux-arm64-wayland.tar.gz"
 
@@ -371,6 +374,14 @@ jobs:
             echo "| Linux (x64, Wayland, RPM) | [\`${LINUX_X64_RPM}\`](${BASE_URL}/${LINUX_X64_RPM}) |"
             echo "| Linux (arm64, Wayland, DEB) | [\`${LINUX_ARM_DEB}\`](${BASE_URL}/${LINUX_ARM_DEB}) |"
             echo "| Linux (arm64, Wayland, RPM) | [\`${LINUX_ARM_RPM}\`](${BASE_URL}/${LINUX_ARM_RPM}) |"
+            echo "| Arch Linux (x64, Wayland) | [\`${LINUX_X64_ARCH_PKG}\`](${BASE_URL}/${LINUX_X64_ARCH_PKG}) |"
+            echo "| Arch Linux (arm64, Wayland) | [\`${LINUX_ARM_ARCH_PKG}\`](${BASE_URL}/${LINUX_ARM_ARCH_PKG}) |"
+            echo
+            echo "Install the Arch Linux package with:"
+            echo
+            echo "\`\`\`bash"
+            echo "sudo pacman -U ./${LINUX_X64_ARCH_PKG}"
+            echo "\`\`\`"
             echo
             echo "## Experimental Downloads"
             echo
@@ -400,6 +411,7 @@ jobs:
             release/*.exe
             release/*.zip
             release/*.deb
+            release/*.pkg.tar.zst
             release/*.rpm
             release/*.AppImage
             release/latest.json
