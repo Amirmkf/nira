@@ -36,8 +36,25 @@ runs:
         workspaces: src-tauri -> target
         key: macos-${{ inputs.arch }}
 
+    # Bump the trailing version when the vendored mpv/FFmpeg source changes,
+    # otherwise the old dylibs stay cached.
+    - name: Cache bundled media libs
+      id: cache-macos-media
+      uses: actions/cache@v4
+      with:
+        path: |
+          src-tauri/libs/mpv
+          src-tauri/tauri.runtime.macos.json
+        key: macos-media-${{ runner.os }}-${{ inputs.arch }}-v1
+
+    - name: Cache Tauri bundler tools
+      uses: actions/cache@v4
+      with:
+        path: ~/Library/Caches/tauri
+        key: tauri-bundler-${{ runner.os }}-${{ runner.arch }}-v1
+
     - name: Install upstream mpv & FFmpeg (Homebrew)
-      if: ${{ env.MPV_LOCAL_BUNDLE_DIR == '' && env.MPV_RELEASE_ASSET_URL == '' }}
+      if: ${{ steps.cache-macos-media.outputs.cache-hit != 'true' && env.MPV_LOCAL_BUNDLE_DIR == '' && env.MPV_RELEASE_ASSET_URL == '' }}
       shell: bash
       env:
         # Ephemeral runners always have fresh taps; the implicit `brew update`
@@ -50,6 +67,7 @@ runs:
         brew install mpv ffmpeg pkg-config
 
     - name: Prepare runtime libs
+      if: steps.cache-macos-media.outputs.cache-hit != 'true'
       shell: bash
       env:
         MPV_TARGET_ARCH: ${{ inputs.arch }}

@@ -6,19 +6,53 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 LIBS_DIR="$PROJECT_ROOT/src-tauri/libs"
 MPV_OUTPUT_DIR="$LIBS_DIR/mpv"
-LOCAL_BUNDLE_ARG="${1:-}"
+STAMP_FILE="$MPV_OUTPUT_DIR/.nira-media-stack.json"
+NIRA_CACHE_DIR="${NIRA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/nira}"
+DOWNLOAD_CACHE_DIR="$NIRA_CACHE_DIR/downloads"
+LOCAL_BUNDLE_ARG=""
+FORCE_REBUILD="${NIRA_FORCE_REBUILD:-0}"
 
 NIRA_MPV_VERSION="${NIRA_MPV_VERSION:-v0.42.0}"
 NIRA_LIBPLACEBO_VERSION="${NIRA_LIBPLACEBO_VERSION:-v7.387.0}"
 FFMPEG_RELEASE_REPO="${FFMPEG_RELEASE_REPO:-BtbN/FFmpeg-Builds}"
 FFMPEG_RELEASE_TAG="${FFMPEG_RELEASE_TAG:-latest}"
 FFMPEG_BRANCH_PREFIX="${FFMPEG_BRANCH_PREFIX:-n8}"
+# FFmpeg 8 ships libavformat major 62. src-tauri/src/ffmpeg/ffi.rs is written for that ABI,
+# so a bundle built from a newer FFmpeg branch (master = major 63) must not slip through.
+NIRA_FFMPEG_AVFORMAT_MAJOR="${NIRA_FFMPEG_AVFORMAT_MAJOR:-62}"
 
-if [[ $# -gt 1 ]]; then
-  echo "[ERROR] Too many arguments."
-  echo "Usage: $0 [local-mpv-bundle-dir]"
-  exit 1
-fi
+usage() {
+  echo "Usage: $0 [--force] [local-mpv-bundle-dir]"
+  echo ""
+  echo "  (no args)              download/build the pinned media stack, or skip it when it is already present"
+  echo "  local-mpv-bundle-dir   install mpv libs from a local directory"
+  echo "  --force, -f            ignore cached downloads and rebuild the stack"
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --force|-f)
+      FORCE_REBUILD=1
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "[ERROR] Unsupported argument: $arg"
+      usage
+      exit 1
+      ;;
+    *)
+      if [[ -n "$LOCAL_BUNDLE_ARG" ]]; then
+        echo "[ERROR] Too many arguments."
+        usage
+        exit 1
+      fi
+      LOCAL_BUNDLE_ARG="$arg"
+      ;;
+  esac
+done
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "[ERROR] setup_runtime_libs_linux.sh requires a Linux host."
@@ -31,6 +65,75 @@ fi
 
 echo "📂 Project Root Directory: $PROJECT_ROOT"
 mkdir -p "$LIBS_DIR"
+
+stack_stamp_content() {
+  printf '{\n  "mpv": "%s",\n  "libplacebo": "%s",\n  "ffmpegBranch": "%s",\n  "ffmpegAvformatMajor": "%s",\n  "arch": "%s"\n}\n' \
+    "$NIRA_MPV_VERSION" "$NIRA_LIBPLACEBO_VERSION" "$FFMPEG_BRANCH_PREFIX" \
+    "$NIRA_FFMPEG_AVFORMAT_MAJOR" "$(normalize_linux_arch)"
+}
+
+write_stack_stamp() {
+  stack_stamp_content > "$STAMP_FILE"
+}
+
+read_avformat_major() {
+  local lib_dir="$1"
+  local soname
+  soname="$(readelf -d "$lib_dir/libavformat.so" 2>/dev/null \
+    | sed -n 's/.*Library soname: \[\([^]]*\)\].*/\1/p' \
+    | head -n 1)"
+  printf '%s' "$soname" | sed -n 's/^libavformat\.so\.\([0-9]\+\)$/\1/p'
+}
+
+# Reuse the libraries already in src-tauri/libs/mpv when they come from the same
+# pinned versions. This avoids a repeated FFmpeg download plus mpv/libplacebo build.
+stack_is_up_to_date() {
+  local required
+  local major
+
+  if [[ "$FORCE_REBUILD" == "1" ]]; then
+    return 1
+  fi
+  if [[ ! -f "$STAMP_FILE" ]]; then
+    return 1
+  fi
+  if [[ "$(cat "$STAMP_FILE")" != "$(stack_stamp_content)" ]]; then
+    return 1
+  fi
+  for required in libmpv.so libavformat.so libavcodec.so libavutil.so libswscale.so; do
+    if [[ ! -e "$MPV_OUTPUT_DIR/$required" ]]; then
+      return 1
+    fi
+  done
+
+  major="$(read_avformat_major "$MPV_OUTPUT_DIR")"
+  [[ "$major" == "$NIRA_FFMPEG_AVFORMAT_MAJOR" ]]
+}
+
+# Download once into the user cache, then reuse the file until --force.
+fetch_cached_asset() {
+  local url="$1"
+  local dest_file="$2"
+  local name
+  local cached
+
+  name="$(basename "${url%%\?*}")"
+  cached="$DOWNLOAD_CACHE_DIR/$name"
+
+  if [[ "$FORCE_REBUILD" != "1" && -s "$cached" ]]; then
+    echo "♻️  Using cached download: $cached"
+    cp -f "$cached" "$dest_file"
+    return
+  fi
+
+  mkdir -p "$DOWNLOAD_CACHE_DIR"
+  echo "⬇️ Downloading: $name"
+  local partial="$dest_file.part"
+  rm -f "$partial"
+  curl -fL --retry 3 --retry-delay 1 -o "$partial" "$url"
+  mv -f "$partial" "$dest_file"
+  cp -f "$dest_file" "$cached"
+}
 
 normalize_linux_arch() {
   local raw="${MPV_TARGET_ARCH:-$(uname -m)}"
@@ -153,8 +256,11 @@ select_ffmpeg_linux_asset_url() {
   fi
 
   # Prefer pinned FFmpeg branch (e.g. n8.x) GPL-shared archive matching Nira's FFmpeg 8 ABI.
+  # BtbN names branch assets `ffmpeg-n8.1-latest-linux64-gpl-shared-8.1.tar.xz`, so the
+  # version suffix is optional here. Without it, only the master asset matches and the
+  # bundle silently gets a newer, incompatible FFmpeg ABI.
   candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -E "ffmpeg-${FFMPEG_BRANCH_PREFIX}[^/]*-${ffmpeg_arch}-gpl-shared\.tar\.xz$" \
+    | grep -E "ffmpeg-${FFMPEG_BRANCH_PREFIX}[^/]*-${ffmpeg_arch}-gpl-shared(-[0-9][0-9.]*)?\.tar\.xz$" \
     | sort -V \
     | tail -n 1 || true)"
   if [[ -n "$candidate" ]]; then
@@ -356,6 +462,32 @@ audit_staged_runtime_dir() {
   done < <(find "$staging_dir" -maxdepth 1 -type f -name '*.so*')
 }
 
+assert_staged_ffmpeg_abi() {
+  local staging_dir="$1"
+  local soname
+  local major
+
+  soname="$(readelf -d "$staging_dir/libavformat.so" 2>/dev/null \
+    | sed -n 's/.*Library soname: \[\([^]]*\)\].*/\1/p' \
+    | head -n 1)"
+  if [[ -z "$soname" ]]; then
+    echo "[ERROR] Cannot read the libavformat SONAME from staged runtime libs." >&2
+    exit 1
+  fi
+
+  major="$(printf '%s' "$soname" | sed -n 's/^libavformat\.so\.\([0-9]\+\)$/\1/p')"
+  if [[ -z "$major" ]]; then
+    echo "[ERROR] Unexpected libavformat SONAME: $soname" >&2
+    exit 1
+  fi
+  if [[ "$major" != "$NIRA_FFMPEG_AVFORMAT_MAJOR" ]]; then
+    echo "[ERROR] Staged FFmpeg has $soname (major $major), but Nira targets FFmpeg 8 (major $NIRA_FFMPEG_AVFORMAT_MAJOR)." >&2
+    echo "[ERROR] src-tauri/src/ffmpeg/ffi.rs uses the FFmpeg 8 ABI, so a newer major breaks remux/thumbnails." >&2
+    echo "[ERROR] Use the pinned branch (FFMPEG_BRANCH_PREFIX=n8) or point NIRA_FFMPEG_AVFORMAT_MAJOR at the major you compiled the bindings for." >&2
+    exit 1
+  fi
+}
+
 finalize_runtime_dir() {
   local source_dir="$1"
   local output_dir="$2"
@@ -419,10 +551,12 @@ finalize_runtime_dir() {
     fi
   done
 
+  assert_staged_ffmpeg_abi "$staging_dir"
   patch_origin_rpath_in_dir "$staging_dir"
   audit_staged_runtime_dir "$staging_dir"
 
   mkdir -p "$output_dir"
+  rm -f "$STAMP_FILE"
   find "$output_dir" -maxdepth 1 \( -type f -o -type l \) -name '*.so*' -delete
   cp -a "$staging_dir"/. "$output_dir"/
   rm -rf "$staging_dir"
@@ -542,7 +676,7 @@ install_mpv_from_release_asset() {
   mkdir -p "$extract_dir"
 
   echo "⬇️ Downloading asset: $asset_name"
-  curl -fL --retry 3 --retry-delay 1 -o "$asset_file" "$asset_url"
+  fetch_cached_asset "$asset_url" "$asset_file"
   extract_asset "$asset_file" "$extract_dir"
   finalize_runtime_dir "$extract_dir" "$output_dir"
   sync_tauri_linux_manifest
@@ -596,8 +730,7 @@ build_bundled_media_stack() {
   fi
 
   local ffmpeg_archive="$tmp_dir/$(basename "${ffmpeg_url%%\?*}")"
-  echo "⬇️ Downloading FFmpeg: $(basename "$ffmpeg_archive")"
-  curl -fL --retry 3 --retry-delay 1 -o "$ffmpeg_archive" "$ffmpeg_url"
+  fetch_cached_asset "$ffmpeg_url" "$ffmpeg_archive"
   tar -xJf "$ffmpeg_archive" -C "$ffmpeg_dir"
 
   local ffmpeg_root
@@ -712,8 +845,9 @@ build_bundled_media_stack() {
   cp -a "$stage_prefix/lib"/libmpv.so* "$collect_dir"/
 
   finalize_runtime_dir "$collect_dir" "$output_dir"
+  write_stack_stamp
   sync_tauri_linux_manifest
-  echo "✅ Bundled Linux media stack ready ($NIRA_MPV_VERSION + FFmpeg 8): $output_dir"
+  echo "✅ Bundled Linux media stack ready ($NIRA_MPV_VERSION + FFmpeg ${FFMPEG_BRANCH_PREFIX}): $output_dir"
 }
 
 main() {
@@ -729,6 +863,13 @@ main() {
 
   if [[ -n "${MPV_RELEASE_ASSET_URL:-}" || ( -n "${MPV_RELEASE_REPO:-}" && -n "${MPV_RELEASE_TAG:-}" ) ]]; then
     install_mpv_from_release_asset "$MPV_OUTPUT_DIR"
+    return
+  fi
+
+  if stack_is_up_to_date; then
+    echo "[INFO] Linux media stack is already up to date ($NIRA_MPV_VERSION, FFmpeg ${FFMPEG_BRANCH_PREFIX})."
+    echo "[INFO] Skipping download and build. Use --force to rebuild."
+    sync_tauri_linux_manifest
     return
   fi
 

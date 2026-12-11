@@ -30,12 +30,29 @@ runs:
         workspaces: src-tauri -> target
         key: windows-${{ inputs.arch }}
 
+    # Bump the trailing version when the pinned mpv/FFmpeg versions in
+    # scripts/setup_runtime_libs_windows.mjs change, otherwise the old libs stay cached.
+    - name: Cache bundled media libs
+      id: cache-windows-media
+      uses: actions/cache@v4
+      with:
+        path: |
+          src-tauri/libs/mpv
+          src-tauri/libs/runtime-libs.win32.json
+        key: windows-media-${{ runner.os }}-${{ inputs.arch }}-v1
+
     - name: Prepare runtime libs
+      if: steps.cache-windows-media.outputs.cache-hit != 'true'
       shell: pwsh
       env:
         GITHUB_TOKEN: ${{ inputs.github_token }}
         MPV_TARGET_ARCH: ${{ inputs.arch }}
       run: pnpm setup:libs:win -- --arch ${{ inputs.arch }}
+
+    - name: Refresh runtime manifest (cached libs)
+      if: steps.cache-windows-media.outputs.cache-hit == 'true'
+      shell: pwsh
+      run: node ./scripts/sync_runtime_libs.mjs --platform win32
 
     - name: Cache Tauri bundler tools
       uses: actions/cache@v4

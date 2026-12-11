@@ -320,6 +320,8 @@ pnpm setup:libs
 
 `pnpm setup:libs` downloads FFmpeg 8 GPL-shared, builds static `libplacebo` and `mpv v0.42.0`, and stages the runtime `.so` files into `src-tauri/libs/mpv`. To opt out and link against your distro's `libmpv-dev` / `libav*-dev` packages instead, set `NIRA_USE_SYSTEM_MPV=1`.
 
+The step is repeatable. A stamp file (`src-tauri/libs/mpv/.nira-media-stack.json`) records the pinned mpv, libplacebo and FFmpeg versions. If it matches and the libraries are present, `pnpm setup:libs` skips the download and the build. Downloads are cached in `~/.cache/nira/downloads` (override with `NIRA_CACHE_DIR`). Use `pnpm setup:libs -- --force` to ignore the cache and rebuild.
+
 #### Windows (x64 & ARM64)
 
 - **Visual Studio C++ Build Tools** with the *Desktop development with C++* workload (MSVC, Windows SDK) — needed by `cargo` and to generate mpv import libraries

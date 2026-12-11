@@ -110,6 +110,13 @@ function hasCommand(command, checkArgs = ["--version"]) {
   return result.status === 0;
 }
 
+function hasExecutable(command) {
+  const result = spawnSync("sh", ["-c", 'command -v "$1" >/dev/null 2>&1', "_", command], {
+    stdio: "ignore",
+  });
+  return result.status === 0;
+}
+
 function walkTree(rootDir, onDirectory, onFile) {
   const queue = [rootDir];
   while (queue.length > 0) {
@@ -612,7 +619,8 @@ function patchRpmPackage(rpmPath, runtimeLibSources) {
         "'rpm' and 'rpmbuild' are required only when repacking an RPM built without src-tauri/tauri.runtime.linux.json. Run via `pnpm bundle:linux:release` or install `rpm` (`rpm-tools` on Arch)."
     );
   }
-  if (!hasCommand("rpm2cpio", ["--version"]) && !existsSync("/usr/bin/rpm2cpio")) {
+  // rpm2cpio has no --version flag, so probe PATH instead of running it.
+  if (!hasExecutable("rpm2cpio")) {
     throw new Error("'rpm2cpio' is required to repack .rpm packages.");
   }
 

@@ -167,6 +167,25 @@ function verifyLinuxRuntimeClosure(entries) {
   }
 }
 
+function warnOnLinuxFfmpegAbiMismatch(entries) {
+  const expectedMajor = process.env.NIRA_FFMPEG_AVFORMAT_MAJOR || "62";
+  const avformatEntry = entries.find((entry) => {
+    const name = basename(entry);
+    return /^libavformat\.so\.\d+$/.test(name) || /^libavformat\.so\.\d+\./.test(name);
+  });
+  if (!avformatEntry) return;
+
+  const fullPath = resolve(projectRoot, "src-tauri", avformatEntry);
+  const match = readElfSoname(fullPath).match(/^libavformat\.so\.(\d+)$/);
+  if (!match) return;
+  if (match[1] === expectedMajor) return;
+
+  console.warn(
+      `[WARN] Bundled FFmpeg is libavformat.so.${match[1]}, but src-tauri/src/ffmpeg/ffi.rs targets major ${expectedMajor}.`
+  );
+  console.warn("[WARN] Remux and thumbnail code may read the wrong struct offsets. Rebuild with: pnpm setup:libs");
+}
+
 function buildLinuxBundleFilesMap(entries) {
   const groupsByRealPath = new Map();
 
@@ -356,6 +375,7 @@ function main() {
   } else {
     if (targetPlatform === "linux") {
       verifyLinuxRuntimeClosure(entries);
+      warnOnLinuxFfmpegAbiMismatch(entries);
     }
     syncRuntimeManifest(targetPlatform, entries);
     if (targetPlatform === "linux") {

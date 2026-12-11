@@ -186,12 +186,28 @@ jobs:
           workspaces: src-tauri -> target
           key: windows-check
 
+      # Same key as .github/actions/release-build-windows so both jobs share one entry.
+      - name: Cache bundled media libs
+        id: cache-windows-media
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/libs/mpv
+            src-tauri/libs/runtime-libs.win32.json
+          key: windows-media-${{ runner.os }}-x64-v1
+
       - name: Prepare runtime libs
+        if: steps.cache-windows-media.outputs.cache-hit != 'true'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ github.token }}
           MPV_TARGET_ARCH: x64
         run: pnpm setup:libs:win -- --arch x64
+
+      - name: Refresh runtime manifest (cached libs)
+        if: steps.cache-windows-media.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: node ./scripts/sync_runtime_libs.mjs --platform win32
 
       - name: Cargo check backend
         shell: pwsh

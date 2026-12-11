@@ -5,7 +5,7 @@
         "title": "Nira",
         "width": 1280,
         "height": 720,
-        "decorations": true,
+        "decorations": false,
         "transparent": true,
         "visible": true
       }

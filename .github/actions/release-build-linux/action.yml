@@ -180,20 +180,18 @@ runs:
           src-tauri/libs/mpv
           src-tauri/libs/runtime-libs.linux.json
           src-tauri/tauri.runtime.linux.json
-        key: linux-media-${{ runner.os }}-${{ runner.arch }}-mpv-v0.42.0-placebo-v7.387.0-ffmpeg-n8-v3
+        # Bump the trailing version when the pinned mpv/libplacebo/FFmpeg versions change.
+        key: linux-media-${{ runner.os }}-${{ runner.arch }}-mpv-v0.42.0-placebo-v7.387.0-ffmpeg-n8-v4
 
     - name: Prepare runtime libs (FFmpeg 8 + mpv 0.42.0)
       shell: bash
       env:
         GITHUB_TOKEN: ${{ inputs.github_token }}
+      # setup_runtime_libs_linux.sh checks its own stamp file and skips the
+      # download/build when the cached stack matches the pinned versions.
       run: |
         set -euo pipefail
-        if [ -e "src-tauri/libs/mpv/libmpv.so.2" ]; then
-          echo "[INFO] Using cached Linux media stack under src-tauri/libs/mpv"
-          node ./scripts/sync_runtime_libs.mjs --platform linux
-        else
-          pnpm setup:libs
-        fi
+        pnpm setup:libs
 
     - name: Cache Tauri bundler tools
       uses: actions/cache@v4
