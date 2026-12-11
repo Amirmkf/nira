@@ -127,11 +127,31 @@ runs:
           rm -rf "$work"
         fi
         {
-          echo "PKG_CONFIG_PATH=$DEPS_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          echo "LD_LIBRARY_PATH=$DEPS_PREFIX/lib:${LD_LIBRARY_PATH:-}"
-          echo "CPATH=$DEPS_PREFIX/include:${CPATH:-}"
+          if [ -n "${PKG_CONFIG_PATH:-}" ]; then
+            echo "PKG_CONFIG_PATH=$DEPS_PREFIX/lib/pkgconfig:$PKG_CONFIG_PATH"
+          else
+            echo "PKG_CONFIG_PATH=$DEPS_PREFIX/lib/pkgconfig"
+          fi
+          if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+            echo "LD_LIBRARY_PATH=$DEPS_PREFIX/lib:$LD_LIBRARY_PATH"
+          else
+            echo "LD_LIBRARY_PATH=$DEPS_PREFIX/lib"
+          fi
+          if [ -n "${CPATH:-}" ]; then
+            echo "CPATH=$DEPS_PREFIX/include:$CPATH"
+          else
+            echo "CPATH=$DEPS_PREFIX/include"
+          fi
         } >> "$GITHUB_ENV"
         echo "$DEPS_PREFIX/bin" >> "$GITHUB_PATH"
+        if ! PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig" pkg-config --atleast-version=1.23.0 wayland-client; then
+          echo "[ERROR] wayland-client >= 1.23.0 not available under $DEPS_PREFIX" >&2
+          exit 1
+        fi
+        if ! PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig" pkg-config --atleast-version=1.4.309 vulkan; then
+          echo "[ERROR] vulkan >= 1.4.309 not available under $DEPS_PREFIX" >&2
+          exit 1
+        fi
 
     - name: Setup Node.js and pnpm
       uses: ./.github/actions/setup-node-pnpm

@@ -646,7 +646,13 @@ build_bundled_media_stack() {
   else
     sys_pc="/usr/lib/pkgconfig:/usr/share/pkgconfig"
   fi
-  export PKG_CONFIG_PATH="${stage_prefix}/lib/pkgconfig:${ffmpeg_root}/lib/pkgconfig:${sys_pc}:${PKG_CONFIG_PATH:-}"
+  # Inherited PKG_CONFIG_PATH (for example a newer Wayland from CI) must come
+  # before the system dirs, otherwise the older system .pc files win.
+  if [[ -n "${PKG_CONFIG_PATH:-}" ]]; then
+    export PKG_CONFIG_PATH="${stage_prefix}/lib/pkgconfig:${ffmpeg_root}/lib/pkgconfig:${PKG_CONFIG_PATH}:${sys_pc}"
+  else
+    export PKG_CONFIG_PATH="${stage_prefix}/lib/pkgconfig:${ffmpeg_root}/lib/pkgconfig:${sys_pc}"
+  fi
 
   echo "🛠️ Building libmpv ($NIRA_MPV_VERSION)..."
   meson setup "$mpv_build" "$mpv_src" \

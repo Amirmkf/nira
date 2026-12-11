@@ -1,6 +1,6 @@
 [package]
 name = "nira"
-version = "1.1.32"
+version = "1.1.33"
 description = "Nira media player desktop runtime"
 license = "GPL-3.0-only"
 authors = ["Nira Contributors"]
