@@ -11,6 +11,7 @@ NIRA_CACHE_DIR="${NIRA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/nira}"
 DOWNLOAD_CACHE_DIR="$NIRA_CACHE_DIR/downloads"
 LOCAL_BUNDLE_ARG=""
 FORCE_REBUILD="${NIRA_FORCE_REBUILD:-0}"
+DEFAULT_MPV_RELEASE_REPO="${DEFAULT_MPV_RELEASE_REPO:-${GITHUB_REPOSITORY:-Amirmkf/nira}}"
 
 NIRA_MPV_VERSION="${NIRA_MPV_VERSION:-v0.42.0}"
 NIRA_LIBPLACEBO_VERSION="${NIRA_LIBPLACEBO_VERSION:-v7.387.0}"
@@ -645,23 +646,38 @@ install_mpv_from_local_bundle() {
 
 install_mpv_from_release_asset() {
   local output_dir="$1"
-  local release_repo="${MPV_RELEASE_REPO:-}"
-  local release_tag="${MPV_RELEASE_TAG:-}"
+  local release_repo="${MPV_RELEASE_REPO:-$DEFAULT_MPV_RELEASE_REPO}"
+  local release_tag="${MPV_RELEASE_TAG:-latest}"
   local explicit_url="${MPV_RELEASE_ASSET_URL:-}"
   local asset_url=""
 
   if [[ -n "$explicit_url" ]]; then
     asset_url="$explicit_url"
   else
-    local release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/${release_tag}"
-    echo "📥 Resolving mpv release asset from ${release_repo}@${release_tag}..."
-    local release_json
-    release_json="$(fetch_release_json "$release_api_url")"
-    asset_url="$(select_asset_url "$release_json" "")"
+    local release_api_url
+    local release_json=""
+    if [[ "$release_tag" == "latest" ]]; then
+      echo "📥 Resolving latest mpv release asset from ${release_repo}..."
+      release_api_url="https://api.github.com/repos/${release_repo}/releases/latest"
+      if release_json="$(fetch_release_json "$release_api_url" 2>/dev/null)"; then
+        asset_url="$(select_asset_url "$release_json" "")"
+      fi
+      if [[ -z "$asset_url" ]]; then
+        release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/latest"
+        if release_json="$(fetch_release_json "$release_api_url" 2>/dev/null)"; then
+          asset_url="$(select_asset_url "$release_json" "")"
+        fi
+      fi
+    else
+      release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/${release_tag}"
+      echo "📥 Resolving mpv release asset from ${release_repo}@${release_tag}..."
+      release_json="$(fetch_release_json "$release_api_url")"
+      asset_url="$(select_asset_url "$release_json" "")"
+    fi
   fi
 
   if [[ -z "$asset_url" ]]; then
-    echo "[ERROR] Cannot find a downloadable Linux asset in release ${release_tag}."
+    echo "[ERROR] Cannot find a downloadable Linux asset in ${release_repo} (tag: ${release_tag})."
     exit 1
   fi
 
@@ -861,7 +877,7 @@ main() {
     return
   fi
 
-  if [[ -n "${MPV_RELEASE_ASSET_URL:-}" || ( -n "${MPV_RELEASE_REPO:-}" && -n "${MPV_RELEASE_TAG:-}" ) ]]; then
+  if [[ -n "${MPV_RELEASE_ASSET_URL:-}" || -n "${MPV_RELEASE_REPO:-}" || -n "${MPV_RELEASE_TAG:-}" ]]; then
     install_mpv_from_release_asset "$MPV_OUTPUT_DIR"
     return
   fi

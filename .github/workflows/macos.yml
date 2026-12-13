@@ -65,7 +65,7 @@ jobs:
           deployment_target: "13.0"
           github_token: ${{ github.token }}
           mpv_release_asset_url: ${{ matrix.arch == 'x64' && (inputs.mpv_release_asset_url || vars.MACOS_X64_MPV_RELEASE_ASSET_URL || vars.MPV_RELEASE_ASSET_URL || secrets.MACOS_X64_MPV_RELEASE_ASSET_URL) || '' }}
-          mpv_release_repo: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_REPO || vars.MPV_RELEASE_REPO) || '' }}
+          mpv_release_repo: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_REPO || vars.MPV_RELEASE_REPO || github.repository) || '' }}
           mpv_release_tag: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_TAG || vars.MPV_RELEASE_TAG) || '' }}
 
       - name: Prepare build artifacts

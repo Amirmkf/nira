@@ -6,6 +6,7 @@ PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 
 LIBS_DIR="$PROJECT_ROOT/src-tauri/libs"
 VULKAN_ICD_MANIFEST_NAME="MoltenVK_icd.json"
+DEFAULT_MPV_RELEASE_REPO="${DEFAULT_MPV_RELEASE_REPO:-${GITHUB_REPOSITORY:-Amirmkf/nira}}"
 LOCAL_BUNDLE_ARG="${1:-}"
 
 if [[ $# -gt 1 ]]; then
@@ -71,6 +72,29 @@ fetch_release_json() {
   fi
 }
 
+resolve_target_arch_info() {
+  local raw_target_arch="${MPV_TARGET_ARCH:-}"
+  local arch
+
+  if [[ -n "$raw_target_arch" ]]; then
+    arch="$(printf '%s' "$raw_target_arch" | tr '[:upper:]' '[:lower:]')"
+  else
+    arch="$(uname -m)"
+  fi
+
+  case "$arch" in
+    arm64|aarch64)
+      echo "arm64"
+      ;;
+    x86_64|amd64|x64|intel)
+      echo "x86_64"
+      ;;
+    *)
+      echo "$arch"
+      ;;
+  esac
+}
+
 select_asset_url() {
   local release_json="$1"
   local explicit_url="${2:-}"
@@ -92,20 +116,14 @@ select_asset_url() {
   fi
 
   raw_target_arch="${MPV_TARGET_ARCH:-}"
-  if [[ -n "$raw_target_arch" ]]; then
-    arch="$(printf '%s' "$raw_target_arch" | tr '[:upper:]' '[:lower:]')"
-  else
-    arch="$(uname -m)"
-  fi
+  arch="$(resolve_target_arch_info)"
 
   case "$arch" in
-    arm64|aarch64)
-      arch='arm64'
+    arm64)
       arch_pattern='(arm64|aarch64)'
       opposite_pattern='(x86_64|amd64|x64|intel)'
       ;;
-    x86_64|amd64|x64|intel)
-      arch='x86_64'
+    x86_64)
       arch_pattern='(x86_64|amd64|x64|intel)'
       opposite_pattern='(arm64|aarch64)'
       ;;
@@ -118,6 +136,16 @@ select_asset_url() {
     echo "🧭 Selecting macOS asset for architecture: $arch (from MPV_TARGET_ARCH=$raw_target_arch)" >&2
   else
     echo "🧭 Selecting macOS asset for architecture: $arch (from uname -m)" >&2
+  fi
+
+  candidate="$(printf '%s\n' "$asset_urls" \
+    | grep -Ei '(mpv|ffmpeg|runtime|libs|bundle)' \
+    | grep -Ei '(darwin|macos|osx).*(tar\.gz|tgz|zip|dylib)$' \
+    | grep -Ei "$arch_pattern" \
+    | head -n 1 || true)"
+  if [[ -n "$candidate" ]]; then
+    echo "$candidate"
+    return
   fi
 
   candidate="$(printf '%s\n' "$asset_urls" \
@@ -168,6 +196,67 @@ select_asset_url() {
   if [[ -n "$candidate" ]]; then
     echo "$candidate"
     return
+  fi
+}
+
+select_latest_release_tag_and_asset() {
+  local releases_json="$1"
+  local target_arch
+  target_arch="$(resolve_target_arch_info)"
+
+  if command -v node >/dev/null 2>&1; then
+    printf '%s' "$releases_json" | node -e '
+      const fs = require("node:fs");
+      const targetArch = process.argv[1];
+      const raw = fs.readFileSync(0, "utf8");
+      if (!raw.trim()) process.exit(0);
+      const parsed = JSON.parse(raw);
+      const releases = (Array.isArray(parsed) ? parsed : [parsed]).filter((r) => r && !r.draft);
+      const archRe = targetArch === "arm64"
+        ? /(arm64|aarch64)/i
+        : targetArch === "x86_64"
+          ? /(x86_64|amd64|x64|intel)/i
+          : new RegExp(targetArch, "i");
+      const oppRe = targetArch === "arm64"
+        ? /(x86_64|amd64|x64|intel)/i
+        : targetArch === "x86_64"
+          ? /(arm64|aarch64)/i
+          : null;
+      const darwinArchive = /(darwin|macos|osx).*\.(tar\.gz|tgz|zip|dylib)$/i;
+      const bundleHint = /(mpv|ffmpeg|runtime|libs|bundle)/i;
+      const archiveExt = /\.(tar\.gz|tgz|zip|dylib)$/i;
+      const otherOs = /(linux|win32|win64|windows|android|ios)/i;
+
+      function pickUrl(urls) {
+        return (
+          urls.find((u) => bundleHint.test(u) && darwinArchive.test(u) && archRe.test(u)) ||
+          urls.find((u) => darwinArchive.test(u) && archRe.test(u)) ||
+          urls.find((u) => archRe.test(u) && darwinArchive.test(u)) ||
+          urls.find((u) => darwinArchive.test(u) && /universal/i.test(u)) ||
+          urls.find((u) => !otherOs.test(u) && archRe.test(u) && archiveExt.test(u)) ||
+          urls.find((u) => darwinArchive.test(u) && (!oppRe || !oppRe.test(u))) ||
+          ""
+        );
+      }
+
+      for (const rel of releases) {
+        const urls = Array.isArray(rel.assets)
+          ? rel.assets.map((a) => a && a.browser_download_url).filter(Boolean)
+          : [];
+        const match = pickUrl(urls);
+        if (match) {
+          process.stdout.write(`${rel.tag_name || ""}\t${match}`);
+          process.exit(0);
+        }
+      }
+    ' "$target_arch"
+    return
+  fi
+
+  local fallback_url
+  fallback_url="$(select_asset_url "$releases_json" "")"
+  if [[ -n "$fallback_url" ]]; then
+    printf '\t%s' "$fallback_url"
   fi
 }
 
@@ -820,9 +909,14 @@ download_mpv() {
   local release_repo="${MPV_RELEASE_REPO:-}"
   local release_tag="${MPV_RELEASE_TAG:-}"
   local explicit_url="${MPV_RELEASE_ASSET_URL:-}"
+  local requested_arch
+  local host_arch
+  local is_cross_arch=0
   local release_api_url
   local release_json
-  local asset_url
+  local resolved_pair=""
+  local resolved_tag=""
+  local asset_url=""
   local tmp_dir
   local asset_name
   local asset_file
@@ -833,30 +927,63 @@ download_mpv() {
     return
   fi
 
-  if [[ -z "$explicit_url" && ( -z "$release_repo" || -z "$release_tag" ) ]]; then
+  requested_arch="$(resolve_target_arch_info)"
+  host_arch="$(uname -m)"
+  if [[ -n "${MPV_TARGET_ARCH:-}" && "$requested_arch" != "$host_arch" ]]; then
+    is_cross_arch=1
+  fi
+
+  if [[ -z "$explicit_url" && -z "$release_repo" && -z "$release_tag" && "$is_cross_arch" -eq 0 ]]; then
     install_mpv_from_homebrew "$output_dir"
     return
   fi
 
+  release_repo="${release_repo:-$DEFAULT_MPV_RELEASE_REPO}"
+  release_tag="${release_tag:-latest}"
+
   if [[ -n "$explicit_url" ]]; then
     asset_url="$explicit_url"
   else
-    echo "📥 Resolving mpv release asset from ${release_repo}@${release_tag}..."
     if [[ "$release_tag" == "latest" ]]; then
+      echo "📥 Resolving latest mpv release asset from ${release_repo}..."
       release_api_url="https://api.github.com/repos/${release_repo}/releases/latest"
-      if ! release_json="$(fetch_release_json "$release_api_url" 2>/dev/null)"; then
+      if release_json="$(fetch_release_json "$release_api_url" 2>/dev/null)"; then
+        resolved_pair="$(select_latest_release_tag_and_asset "$release_json")"
+      fi
+
+      if [[ -z "${resolved_pair#*$'\t'}" ]]; then
         release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/latest"
+        if release_json="$(fetch_release_json "$release_api_url" 2>/dev/null)"; then
+          resolved_pair="$(select_latest_release_tag_and_asset "$release_json")"
+        fi
+      fi
+
+      if [[ -z "${resolved_pair#*$'\t'}" ]]; then
+        release_api_url="https://api.github.com/repos/${release_repo}/releases?per_page=15"
         release_json="$(fetch_release_json "$release_api_url")"
+        resolved_pair="$(select_latest_release_tag_and_asset "$release_json")"
+      fi
+
+      resolved_tag="${resolved_pair%%$'\t'*}"
+      asset_url="${resolved_pair#*$'\t'}"
+      if [[ -n "$resolved_tag" ]]; then
+        release_tag="$resolved_tag"
+        echo "🏷️  Resolved release tag: $release_tag"
       fi
     else
+      echo "📥 Resolving mpv release asset from ${release_repo}@${release_tag}..."
       release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/${release_tag}"
       release_json="$(fetch_release_json "$release_api_url")"
+      resolved_pair="$(select_latest_release_tag_and_asset "$release_json")"
+      asset_url="${resolved_pair#*$'\t'}"
+      if [[ -z "$asset_url" ]]; then
+        asset_url="$(select_asset_url "$release_json" "")"
+      fi
     fi
-    asset_url="$(select_asset_url "$release_json" "")"
   fi
 
   if [[ -z "$asset_url" ]]; then
-    echo "[ERROR] Cannot find a downloadable asset in release ${release_tag}."
+    echo "[ERROR] Cannot find a downloadable macOS ($requested_arch) asset in ${release_repo} (tag: ${release_tag})."
     echo "You can override via MPV_RELEASE_ASSET_URL=<direct-download-url> pnpm setup:libs"
     exit 1
   fi
