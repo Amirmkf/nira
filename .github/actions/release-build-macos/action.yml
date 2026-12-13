@@ -11,6 +11,18 @@ inputs:
   github_token:
     description: "GitHub token for release API requests"
     required: true
+  mpv_release_asset_url:
+    description: "Direct URL to a prebuilt macOS mpv + FFmpeg bundle (.tar.gz or .zip)"
+    required: false
+    default: ""
+  mpv_release_repo:
+    description: "GitHub repository (owner/repo) hosting prebuilt macOS mpv + FFmpeg bundle"
+    required: false
+    default: ""
+  mpv_release_tag:
+    description: "GitHub release tag in mpv_release_repo"
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -36,6 +48,23 @@ runs:
         workspaces: src-tauri -> target
         key: macos-${{ inputs.arch }}
 
+    - name: Resolve media cache key
+      id: media-cache-key
+      shell: bash
+      env:
+        ASSET_URL: ${{ inputs.mpv_release_asset_url || env.MPV_RELEASE_ASSET_URL }}
+        RELEASE_REPO: ${{ inputs.mpv_release_repo || env.MPV_RELEASE_REPO }}
+        RELEASE_TAG: ${{ inputs.mpv_release_tag || env.MPV_RELEASE_TAG }}
+        LOCAL_DIR: ${{ env.MPV_LOCAL_BUNDLE_DIR }}
+      run: |
+        set -euo pipefail
+        if [ -n "${ASSET_URL}${RELEASE_REPO}${RELEASE_TAG}${LOCAL_DIR}" ]; then
+          digest="$(printf '%s|%s|%s|%s' "$ASSET_URL" "$RELEASE_REPO" "$RELEASE_TAG" "$LOCAL_DIR" | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
+          echo "key=macos-media-${{ runner.os }}-${{ inputs.arch }}-${digest}-v1" >> "$GITHUB_OUTPUT"
+        else
+          echo "key=macos-media-${{ runner.os }}-${{ inputs.arch }}-v1" >> "$GITHUB_OUTPUT"
+        fi
+
     # Bump the trailing version when the vendored mpv/FFmpeg source changes,
     # otherwise the old dylibs stay cached.
     - name: Cache bundled media libs
@@ -45,7 +74,7 @@ runs:
         path: |
           src-tauri/libs/mpv
           src-tauri/tauri.runtime.macos.json
-        key: macos-media-${{ runner.os }}-${{ inputs.arch }}-v1
+        key: ${{ steps.media-cache-key.outputs.key }}
 
     - name: Cache Tauri bundler tools
       uses: actions/cache@v4
@@ -54,7 +83,7 @@ runs:
         key: tauri-bundler-${{ runner.os }}-${{ runner.arch }}-v1
 
     - name: Install upstream mpv & FFmpeg (Homebrew)
-      if: ${{ steps.cache-macos-media.outputs.cache-hit != 'true' && env.MPV_LOCAL_BUNDLE_DIR == '' && env.MPV_RELEASE_ASSET_URL == '' }}
+      if: ${{ steps.cache-macos-media.outputs.cache-hit != 'true' && !(inputs.arch == 'x64' && runner.arch != 'X64') && env.MPV_LOCAL_BUNDLE_DIR == '' && inputs.mpv_release_asset_url == '' && env.MPV_RELEASE_ASSET_URL == '' && ((inputs.mpv_release_repo == '' && env.MPV_RELEASE_REPO == '') || (inputs.mpv_release_tag == '' && env.MPV_RELEASE_TAG == '')) }}
       shell: bash
       env:
         # Ephemeral runners always have fresh taps; the implicit `brew update`
@@ -66,12 +95,32 @@ runs:
         set -euo pipefail
         brew install --force-bottle mpv ffmpeg pkg-config
 
+    - name: Validate x64 prebuilt bundle configuration
+      if: ${{ steps.cache-macos-media.outputs.cache-hit != 'true' && inputs.arch == 'x64' && runner.arch != 'X64' }}
+      shell: bash
+      env:
+        LOCAL_DIR: ${{ env.MPV_LOCAL_BUNDLE_DIR }}
+        ASSET_URL: ${{ inputs.mpv_release_asset_url || env.MPV_RELEASE_ASSET_URL }}
+        RELEASE_REPO: ${{ inputs.mpv_release_repo || env.MPV_RELEASE_REPO }}
+        RELEASE_TAG: ${{ inputs.mpv_release_tag || env.MPV_RELEASE_TAG }}
+      run: |
+        set -euo pipefail
+        if [ -z "$LOCAL_DIR" ] && [ -z "$ASSET_URL" ] && { [ -z "$RELEASE_REPO" ] || [ -z "$RELEASE_TAG" ]; }; then
+          echo "[ERROR] Cross-compiling macOS x64 on ${{ runner.arch }} requires a prebuilt x86_64 mpv + FFmpeg bundle." >&2
+          echo "[ERROR] Set repository variable MACOS_X64_MPV_RELEASE_ASSET_URL (or MPV_RELEASE_ASSET_URL), or MPV_RELEASE_REPO + MPV_RELEASE_TAG." >&2
+          exit 1
+        fi
+
     - name: Prepare runtime libs
       if: steps.cache-macos-media.outputs.cache-hit != 'true'
       shell: bash
       env:
         MPV_TARGET_ARCH: ${{ inputs.arch }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
+        MACOSX_DEPLOYMENT_TARGET: ${{ inputs.deployment_target }}
+        MPV_RELEASE_ASSET_URL: ${{ inputs.mpv_release_asset_url || env.MPV_RELEASE_ASSET_URL }}
+        MPV_RELEASE_REPO: ${{ inputs.mpv_release_repo || env.MPV_RELEASE_REPO }}
+        MPV_RELEASE_TAG: ${{ inputs.mpv_release_tag || env.MPV_RELEASE_TAG }}
       run: pnpm setup:libs
 
     - name: Build Nira App
@@ -83,13 +132,24 @@ runs:
         HOST_ARCH="$(uname -m)"
         if [ "${{ inputs.arch }}" = "x64" ] && [ "$HOST_ARCH" != "x86_64" ]; then
           MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles app
-          ./scripts/bundle_runtime_libs_macos.sh ./src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Nira.app
-          ./scripts/bundle_dmg_macos.sh ./src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Nira.app
+          APP_PATH="./src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Nira.app"
+          ./scripts/bundle_runtime_libs_macos.sh "$APP_PATH"
+
+          if ! lipo -archs "$APP_PATH/Contents/MacOS/Nira" | grep -qw "x86_64"; then
+            echo "[ERROR] Built app binary is not x86_64: $(lipo -archs "$APP_PATH/Contents/MacOS/Nira")" >&2
+            exit 1
+          fi
+          if ! lipo -archs "$APP_PATH/Contents/Frameworks/libmpv.2.dylib" | grep -qw "x86_64"; then
+            echo "[ERROR] Bundled libmpv.2.dylib is not x86_64: $(lipo -archs "$APP_PATH/Contents/Frameworks/libmpv.2.dylib")" >&2
+            exit 1
+          fi
+
+          ./scripts/bundle_dmg_macos.sh "$APP_PATH"
 
           mkdir -p src-tauri/target/release/bundle
           rm -rf src-tauri/target/release/bundle/macos src-tauri/target/release/bundle/dmg
-          cp -R src-tauri/target/x86_64-apple-darwin/release/bundle/macos src-tauri/target/release/bundle/macos
-          cp -R src-tauri/target/x86_64-apple-darwin/release/bundle/dmg src-tauri/target/release/bundle/dmg
+          cp -a src-tauri/target/x86_64-apple-darwin/release/bundle/macos src-tauri/target/release/bundle/macos
+          cp -a src-tauri/target/x86_64-apple-darwin/release/bundle/dmg src-tauri/target/release/bundle/dmg
         else
           pnpm bundle:mac:release
         fi

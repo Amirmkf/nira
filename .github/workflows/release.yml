@@ -71,11 +71,11 @@ jobs:
       matrix:
         include:
           - runner: macos-15
-            runner_label: macos-15
+            runner_label: macos-15 (arm64)
             arch: arm64
             deployment_target: "13.0"
-          - runner: macos-15-intel
-            runner_label: macos-15-intel
+          - runner: macos-15
+            runner_label: macos-15 (x64)
             arch: x64
             deployment_target: "13.0"
     steps:
@@ -96,6 +96,9 @@ jobs:
           arch: ${{ matrix.arch }}
           deployment_target: ${{ matrix.deployment_target }}
           github_token: ${{ github.token }}
+          mpv_release_asset_url: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_ASSET_URL || vars.MPV_RELEASE_ASSET_URL || secrets.MACOS_X64_MPV_RELEASE_ASSET_URL) || '' }}
+          mpv_release_repo: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_REPO || vars.MPV_RELEASE_REPO) || '' }}
+          mpv_release_tag: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_TAG || vars.MPV_RELEASE_TAG) || '' }}
 
       - name: Prepare release assets
         run: |

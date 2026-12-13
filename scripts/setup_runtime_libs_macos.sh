@@ -78,6 +78,7 @@ select_asset_url() {
   local candidate
   local arch
   local arch_pattern
+  local opposite_pattern=""
   local raw_target_arch
 
   if [[ -n "$explicit_url" ]]; then
@@ -101,10 +102,12 @@ select_asset_url() {
     arm64|aarch64)
       arch='arm64'
       arch_pattern='(arm64|aarch64)'
+      opposite_pattern='(x86_64|amd64|x64|intel)'
       ;;
     x86_64|amd64|x64|intel)
       arch='x86_64'
       arch_pattern='(x86_64|amd64|x64|intel)'
+      opposite_pattern='(arm64|aarch64)'
       ;;
     *)
       arch_pattern="(${arch})"
@@ -127,6 +130,14 @@ select_asset_url() {
   fi
 
   candidate="$(printf '%s\n' "$asset_urls" \
+    | grep -Ei "${arch_pattern}.*(darwin|macos|osx).*(tar\.gz|tgz|zip|dylib)$" \
+    | head -n 1 || true)"
+  if [[ -n "$candidate" ]]; then
+    echo "$candidate"
+    return
+  fi
+
+  candidate="$(printf '%s\n' "$asset_urls" \
     | grep -Ei '(darwin|macos|osx).*(tar\.gz|tgz|zip|dylib)$' \
     | grep -Ei 'universal' \
     | head -n 1 || true)"
@@ -136,16 +147,24 @@ select_asset_url() {
   fi
 
   candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(darwin|macos|osx).*(tar\.gz|tgz|zip|dylib)$' \
+    | grep -Eiv '(linux|win32|win64|windows|android|ios)' \
+    | grep -Ei "${arch_pattern}.*(tar\.gz|tgz|zip|dylib)$" \
     | head -n 1 || true)"
   if [[ -n "$candidate" ]]; then
     echo "$candidate"
     return
   fi
 
-  candidate="$(printf '%s\n' "$asset_urls" \
-    | grep -Ei '(tar\.gz|tgz|zip|dylib)$' \
-    | head -n 1 || true)"
+  if [[ -n "$opposite_pattern" ]]; then
+    candidate="$(printf '%s\n' "$asset_urls" \
+      | grep -Ei '(darwin|macos|osx).*(tar\.gz|tgz|zip|dylib)$' \
+      | grep -Eiv "$opposite_pattern" \
+      | head -n 1 || true)"
+  else
+    candidate="$(printf '%s\n' "$asset_urls" \
+      | grep -Ei '(darwin|macos|osx).*(tar\.gz|tgz|zip|dylib)$' \
+      | head -n 1 || true)"
+  fi
   if [[ -n "$candidate" ]]; then
     echo "$candidate"
     return
@@ -233,6 +252,68 @@ validate_dylib_minos() {
   fi
 }
 
+resolve_requested_lipo_arch() {
+  local raw="${MPV_TARGET_ARCH:-$(uname -m)}"
+  case "$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')" in
+    arm64|aarch64)
+      echo "arm64"
+      ;;
+    x86_64|amd64|x64|intel)
+      echo "x86_64"
+      ;;
+    *)
+      echo "$raw"
+      ;;
+  esac
+}
+
+validate_dylib_arch() {
+  local output_dir="$1"
+  local expected_arch
+
+  if ! command -v lipo >/dev/null 2>&1; then
+    return
+  fi
+
+  expected_arch="$(resolve_requested_lipo_arch)"
+  echo "🔎 Validating dylib Mach-O architecture slice: $expected_arch"
+
+  while IFS= read -r dylib; do
+    local archs
+    archs="$(lipo -archs "$dylib" 2>/dev/null || true)"
+    if [[ -z "$archs" ]]; then
+      echo "[ERROR] Unable to inspect Mach-O architectures for $(basename "$dylib")." >&2
+      exit 1
+    fi
+    if ! printf '%s\n' "$archs" | tr ' ' '\n' | grep -Fxq "$expected_arch"; then
+      echo "[ERROR] $(basename "$dylib") only has architecture(s) [$archs], missing required '$expected_arch'." >&2
+      exit 1
+    fi
+  done < <(find "$output_dir" -maxdepth 1 -type f -name '*.dylib' | sort)
+}
+
+validate_required_media_dylibs() {
+  local output_dir="$1"
+  local missing=()
+  local lib
+
+  if [[ ! -f "$output_dir/libmpv.2.dylib" && ! -f "$output_dir/libmpv.dylib" ]]; then
+    missing+=("libmpv")
+  fi
+
+  for lib in avformat avcodec avutil swscale; do
+    if ! find "$output_dir" -maxdepth 1 \( -type f -o -type l \) -name "lib${lib}*.dylib" | grep -q .; then
+      missing+=("lib${lib}")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "[ERROR] Bundle under $output_dir is missing required media libraries: ${missing[*]}" >&2
+    echo "[ERROR] Nira links against libmpv and FFmpeg shared libraries (avformat, avcodec, avutil, swscale)." >&2
+    exit 1
+  fi
+}
+
 extract_asset() {
   local asset_file="$1"
   local extract_dir="$2"
@@ -279,29 +360,34 @@ copy_dylibs_to_dir() {
   if [[ "$source_real" == "$output_real" ]]; then
     staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/nira-mpv-stage.XXXXXX")"
     while IFS= read -r dylib; do
-      cp -f "$dylib" "$staging_dir/$(basename "$dylib")"
-    done < <(find -H "$extract_dir" -type f -name '*.dylib')
+      cp -fL "$dylib" "$staging_dir/$(basename "$dylib")"
+    done < <(find -L "$extract_dir" -type f -name '*.dylib')
     source_dir="$staging_dir"
   fi
 
-  dylib_count="$(find -H "$source_dir" -type f -name '*.dylib' | wc -l | tr -d ' ')"
+  dylib_count="$(find -L "$source_dir" -type f -name '*.dylib' | wc -l | tr -d ' ')"
   if [[ "$dylib_count" -eq 0 ]]; then
     echo "[ERROR] Release asset does not contain any .dylib files."
     rm -rf "$staging_dir" 2>/dev/null || true
     exit 1
   fi
 
-  find "$output_dir" -maxdepth 1 -type f -name '*.dylib' -delete
+  find "$output_dir" -maxdepth 1 \( -type f -o -type l \) -name '*.dylib' -delete
 
   while IFS= read -r dylib; do
-    cp -f "$dylib" "$output_dir/$(basename "$dylib")"
-  done < <(find -H "$source_dir" -type f -name '*.dylib')
+    local dylib_name
+    dylib_name="$(basename "$dylib")"
+    if [[ "$dylib_name" == "$link_name" ]] && find -L "$source_dir" -type f -name "$canonical_name" | grep -q .; then
+      continue
+    fi
+    cp -fL "$dylib" "$output_dir/$dylib_name"
+  done < <(find -L "$source_dir" -type f -name '*.dylib')
 
   root_lib="$output_dir/$canonical_name"
   if [[ ! -f "$root_lib" ]]; then
-    root_lib="$(find "$output_dir" -maxdepth 1 -type f -name 'lib*.dylib' | head -n 1 || true)"
+    root_lib="$(find "$output_dir" -maxdepth 1 -type f -name 'libmpv*.dylib' | sort | head -n 1 || true)"
     if [[ -z "$root_lib" ]]; then
-      echo "[ERROR] Cannot find expected dylib in source asset."
+      echo "[ERROR] Cannot find expected $canonical_name or libmpv*.dylib in source asset."
       rm -rf "$staging_dir" 2>/dev/null || true
       exit 1
     fi
@@ -524,6 +610,8 @@ install_mpv_from_local_bundle() {
 
   echo "📦 Using local mpv bundle: $local_bundle_dir"
   copy_dylibs_to_dir "$local_bundle_dir" "$output_dir" "libmpv.2.dylib" "libmpv.dylib"
+  validate_required_media_dylibs "$output_dir"
+  validate_dylib_arch "$output_dir"
   copy_vulkan_icd_manifest_to_dir "$local_bundle_dir" "$output_dir"
   validate_vulkan_runtime_files "$output_dir"
   validate_dylib_minos "$output_dir"
@@ -713,6 +801,8 @@ install_mpv_from_homebrew() {
 
   echo "📦 Collecting upstream Homebrew mpv runtime dylibs from: $mpv_prefix"
   copy_dylibs_to_dir "$tmp_stage" "$output_dir" "libmpv.2.dylib" "libmpv.dylib"
+  validate_required_media_dylibs "$output_dir"
+  validate_dylib_arch "$output_dir"
   copy_vulkan_icd_manifest_to_dir "$tmp_stage" "$output_dir"
   validate_vulkan_runtime_files "$output_dir"
   validate_dylib_minos "$output_dir" "0"
@@ -751,9 +841,17 @@ download_mpv() {
   if [[ -n "$explicit_url" ]]; then
     asset_url="$explicit_url"
   else
-    release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/${release_tag}"
     echo "📥 Resolving mpv release asset from ${release_repo}@${release_tag}..."
-    release_json="$(fetch_release_json "$release_api_url")"
+    if [[ "$release_tag" == "latest" ]]; then
+      release_api_url="https://api.github.com/repos/${release_repo}/releases/latest"
+      if ! release_json="$(fetch_release_json "$release_api_url" 2>/dev/null)"; then
+        release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/latest"
+        release_json="$(fetch_release_json "$release_api_url")"
+      fi
+    else
+      release_api_url="https://api.github.com/repos/${release_repo}/releases/tags/${release_tag}"
+      release_json="$(fetch_release_json "$release_api_url")"
+    fi
     asset_url="$(select_asset_url "$release_json" "")"
   fi
 
@@ -780,6 +878,8 @@ download_mpv() {
 
   echo "🧩 Installing dylibs to $output_dir"
   copy_dylibs_to_dir "$extract_dir" "$output_dir" "libmpv.2.dylib" "libmpv.dylib"
+  validate_required_media_dylibs "$output_dir"
+  validate_dylib_arch "$output_dir"
   copy_vulkan_icd_manifest_to_dir "$extract_dir" "$output_dir"
   validate_vulkan_runtime_files "$output_dir"
   validate_dylib_minos "$output_dir"

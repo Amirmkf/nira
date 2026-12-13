@@ -12,6 +12,11 @@ on:
           - all
           - arm64
           - x64
+      mpv_release_asset_url:
+        description: "Optional prebuilt macOS x64 mpv/FFmpeg bundle URL (overrides repo variables)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -32,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           ARM64='{"arch":"arm64","runner":"macos-15"}'
-          X64='{"arch":"x64","runner":"macos-15-intel"}'
+          X64='{"arch":"x64","runner":"macos-15"}'
           case "${{ inputs.arch }}" in
             arm64) include="$ARM64" ;;
             x64) include="$X64" ;;
@@ -59,6 +64,9 @@ jobs:
           arch: ${{ matrix.arch }}
           deployment_target: "13.0"
           github_token: ${{ github.token }}
+          mpv_release_asset_url: ${{ matrix.arch == 'x64' && (inputs.mpv_release_asset_url || vars.MACOS_X64_MPV_RELEASE_ASSET_URL || vars.MPV_RELEASE_ASSET_URL || secrets.MACOS_X64_MPV_RELEASE_ASSET_URL) || '' }}
+          mpv_release_repo: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_REPO || vars.MPV_RELEASE_REPO) || '' }}
+          mpv_release_tag: ${{ matrix.arch == 'x64' && (vars.MACOS_X64_MPV_RELEASE_TAG || vars.MPV_RELEASE_TAG) || '' }}
 
       - name: Prepare build artifacts
         run: |
