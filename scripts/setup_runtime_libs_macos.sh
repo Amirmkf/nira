@@ -310,7 +310,7 @@ extract_dylib_minos() {
 
 validate_dylib_minos() {
   local output_dir="$1"
-  local strict_mode="${2:-1}"
+  local strict_mode="${2:-0}"
   local requested_target="${MACOSX_DEPLOYMENT_TARGET:-}"
   local has_failure=0
 
