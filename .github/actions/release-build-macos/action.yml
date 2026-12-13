@@ -117,10 +117,11 @@ runs:
         if [ "${{ inputs.arch }}" = "x64" ] && [ "$HOST_ARCH" != "x86_64" ]; then
           MPV_TARGET_ARCH=x86_64 pnpm tauri build --target x86_64-apple-darwin --bundles app
           APP_PATH="./src-tauri/target/x86_64-apple-darwin/release/bundle/macos/Nira.app"
-          ./scripts/bundle_runtime_libs_macos.sh "$APP_PATH"
+          bash ./scripts/bundle_runtime_libs_macos.sh "$APP_PATH"
 
-          if ! lipo -archs "$APP_PATH/Contents/MacOS/Nira" | grep -qw "x86_64"; then
-            echo "[ERROR] Built app binary is not x86_64: $(lipo -archs "$APP_PATH/Contents/MacOS/Nira")" >&2
+          APP_BIN="$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f | head -n 1 || true)"
+          if [ -z "$APP_BIN" ] || ! lipo -archs "$APP_BIN" | grep -qw "x86_64"; then
+            echo "[ERROR] Built app binary ($APP_BIN) is not x86_64: $(lipo -archs "$APP_BIN" 2>/dev/null || echo 'missing')" >&2
             exit 1
           fi
           if ! lipo -archs "$APP_PATH/Contents/Frameworks/libmpv.2.dylib" | grep -qw "x86_64"; then
@@ -128,7 +129,7 @@ runs:
             exit 1
           fi
 
-          ./scripts/bundle_dmg_macos.sh "$APP_PATH"
+          bash ./scripts/bundle_dmg_macos.sh "$APP_PATH"
 
           mkdir -p src-tauri/target/release/bundle
           rm -rf src-tauri/target/release/bundle/macos src-tauri/target/release/bundle/dmg
