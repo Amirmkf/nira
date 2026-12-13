@@ -182,13 +182,17 @@ export const useRenderingSettingsSection = () => {
         if (Array.isArray(nativeSelected)) {
             paths = nativeSelected;
         } else {
-            const selected = await open({
-                multiple: true,
-                directory: false,
-                title: "Select shader files or folders",
-            });
-            if (!selected) return;
-            paths = Array.isArray(selected) ? selected : [selected];
+            try {
+                const selected = await open({
+                    multiple: true,
+                    directory: false,
+                    title: "Select shader files or folders",
+                });
+                if (!selected) return;
+                paths = Array.isArray(selected) ? selected : [selected];
+            } catch {
+                return;
+            }
         }
 
         const expanded = await resolveShaderCandidates(paths);

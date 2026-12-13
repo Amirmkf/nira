@@ -64,7 +64,7 @@ runs:
         HOMEBREW_NO_ENV_HINTS: "1"
       run: |
         set -euo pipefail
-        brew install mpv ffmpeg pkg-config
+        brew install --force-bottle mpv ffmpeg pkg-config
 
     - name: Prepare runtime libs
       if: steps.cache-macos-media.outputs.cache-hit != 'true'

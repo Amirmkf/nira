@@ -6,6 +6,7 @@ import type {
     NetworkFileRow,
     NetworkConnection,
 } from "../types/network";
+import { isTauriRuntime } from "../utils/tauriRuntime";
 
 type PathCrumb = {
     label: string;
@@ -164,6 +165,9 @@ export const useNetworkBrowser = (
         errorMessage.value = "";
         await nextTick();
         try {
+            if (!isTauriRuntime()) {
+                throw new Error("Network browsing requires the desktop app.");
+            }
             const result = await invoke<NetworkBrowseResult>("browse_network_connection", {
                 payload: {
                     connectionId,

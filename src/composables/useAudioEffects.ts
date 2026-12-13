@@ -4,6 +4,7 @@ import {
     loadUiState,
     saveUiState,
 } from "./useUiStateStore";
+import { isTauriRuntime } from "../utils/tauriRuntime";
 
 export type AudioEffectPreset =
     | "off"
@@ -199,6 +200,7 @@ const persistDebounced = () => {
 };
 
 const removeEffectsFilter = async () => {
+    if (!isTauriRuntime()) return;
     try {
         await invoke("mpv_run_command", {
             args: ["af", "remove", AUDIO_EFFECTS_FILTER_LABEL],
@@ -209,6 +211,7 @@ const removeEffectsFilter = async () => {
 };
 
 const applyCurrentEffectsToMpv = async () => {
+    if (!isTauriRuntime()) return;
     if (effectsSuspended.value) {
         await removeEffectsFilter();
         return;

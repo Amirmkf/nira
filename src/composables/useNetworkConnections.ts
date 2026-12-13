@@ -313,6 +313,14 @@ export const useNetworkConnections = () => {
             connection.id,
             connection.protocol,
         );
+        if (!isTauriRuntime()) {
+            connections.value = connections.value.map((item) =>
+                item.id === oldId || item.id === connection.id ? cloneConnection(connection) : item,
+            );
+            selectedConnectionId.value = connection.id;
+            ensureSelection();
+            return;
+        }
         let saved = await invoke<NetworkConnection[]>("save_network_connection", {
             connection,
         });
@@ -329,6 +337,13 @@ export const useNetworkConnections = () => {
     const deleteSelectedConnection = async () => {
         const connection = selectedConnection.value;
         if (!connection) return;
+        if (!isTauriRuntime()) {
+            connections.value = connections.value.filter(
+                (item) => item.id !== connection.id,
+            );
+            ensureSelection();
+            return;
+        }
         const saved = await invoke<NetworkConnection[]>("delete_network_connection", {
             connectionId: connection.id,
         });

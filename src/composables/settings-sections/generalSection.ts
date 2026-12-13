@@ -732,23 +732,27 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
             }
             return;
         }
-        const selected = await open({
-            multiple: false,
-            directory: false,
-            title: translateSettingsText(
-                getSettingsLocale(),
-                item.browseTitle ?? "Select file",
-            ),
-            filters:
-                item.label === MPV_CONFIG_PATH_SETTING_LABEL
-                    ? [{ name: "mpv config", extensions: ["conf"] }]
-                    : undefined,
-        });
-        if (selected) {
-            item.value = selected as string;
-            if (item.label === YTDL_PATH_SETTING_LABEL) {
-                item.validationMessage = undefined;
+        try {
+            const selected = await open({
+                multiple: false,
+                directory: false,
+                title: translateSettingsText(
+                    getSettingsLocale(),
+                    item.browseTitle ?? "Select file",
+                ),
+                filters:
+                    item.label === MPV_CONFIG_PATH_SETTING_LABEL
+                        ? [{ name: "mpv config", extensions: ["conf"] }]
+                        : undefined,
+            });
+            if (selected) {
+                item.value = selected as string;
+                if (item.label === YTDL_PATH_SETTING_LABEL) {
+                    item.validationMessage = undefined;
+                }
             }
+        } catch {
+            // Ignore native file dialog errors in non-Tauri environments.
         }
     };
 
