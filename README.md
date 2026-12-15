@@ -11,13 +11,13 @@
 </p>
 
 <p>
-  <a href="https://github.com/Amirmkf/soia/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="Download Latest Release" /></a>
-  <a href="https://github.com/Amirmkf/soia/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="Report a Bug" /></a>
+  <a href="https://github.com/Amirmkf/nira/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="Download Latest Release" /></a>
+  <a href="https://github.com/Amirmkf/nira/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="Report a Bug" /></a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/github/v/Amirmkf/soia?style=flat-square&label=Latest%20Release&color=6366f1" alt="Latest Release" />
-  <img src="https://img.shields.io/github/stars/Amirmkf/soia?style=flat-square&color=f59e0b" alt="Stars" />
+  <img src="https://img.shields.io/github/v/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="Latest Release" />
+  <img src="https://img.shields.io/github/stars/Amirmkf/nira?style=flat-square&color=f59e0b" alt="Stars" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Vue%203%20%2B%20mpv-orange?style=flat-square" alt="Built with Tauri, Vue and mpv" />
   <img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="License" />
@@ -149,7 +149,7 @@ Playback goes straight to upstream **libmpv** through Nira's own Rust FFI bindin
 
 ## Installation
 
-Download installers and portable archives from the [releases page](https://github.com/Amirmkf/soia/releases).
+Download installers and portable archives from the [releases page](https://github.com/Amirmkf/nira/releases).
 
 | Platform | Requirement | Download |
 | :--- | :--- | :--- |
@@ -171,8 +171,6 @@ sudo apt install ./Nira-*.deb
 # Fedora / RPM-based distros (glibc >= 2.39)
 sudo dnf install ./Nira-*.rpm
 ```
-
-Homebrew cask and winget packages are published for upstream Soia only, so this fork ships GitHub Releases; use the [Development](#development) commands to build the bundles yourself.
 
 ---
 
@@ -214,7 +212,7 @@ Application data lives in your OS's standard Tauri local app data directory:
 ---
 ## Roadmap & What's Next
 
-> Here's what is planned or being worked on next. Priorities may shift — have an idea or want to help? [Open an issue](https://github.com/Amirmkf/soia/issues).
+> Here's what is planned or being worked on next. Priorities may shift — have an idea or want to help? [Open an issue](https://github.com/Amirmkf/nira/issues).
 
 | # | Planned Item | Description |
 | :-- | :----------- | :---------- |
@@ -472,9 +470,9 @@ Special thanks to:
 **If you like Nira, consider giving it a ⭐ on GitHub!**
 
 <p>
-  <a href="https://github.com/Amirmkf/soia/releases">⬇️ Download</a> ·
-  <a href="https://github.com/Amirmkf/soia/issues">🐞 Report a Bug</a> ·
-  <a href="https://github.com/Amirmkf/soia">⭐ Star on GitHub</a>
+  <a href="https://github.com/Amirmkf/nira/releases">⬇️ Download</a> ·
+  <a href="https://github.com/Amirmkf/nira/issues">🐞 Report a Bug</a> ·
+  <a href="https://github.com/Amirmkf/nira">⭐ Star on GitHub</a>
 </p>
 
 </div>
