@@ -13,13 +13,13 @@
 </p>
 
 <p dir="ltr">
-  <a href="https://github.com/Amirmkf/soia/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="دانلود آخرین نسخه" /></a>
-  <a href="https://github.com/Amirmkf/soia/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="گزارش باگ" /></a>
+  <a href="https://github.com/Amirmkf/nira/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="دانلود آخرین نسخه" /></a>
+  <a href="https://github.com/Amirmkf/nira/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="گزارش باگ" /></a>
 </p>
 
 <p dir="ltr">
-  <img src="https://img.shields.io/github/v/Amirmkf/soia?style=flat-square&label=Latest%20Release&color=6366f1" alt="آخرین نسخه" />
-  <img src="https://img.shields.io/github/stars/Amirmkf/soia?style=flat-square&color=f59e0b" alt="ستاره‌ها" />
+  <img src="https://img.shields.io/github/v/release/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="آخرین نسخه" />
+  <img src="https://img.shields.io/github/stars/Amirmkf/nira?style=flat-square&color=f59e0b" alt="ستاره‌ها" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square" alt="پلتفرم" />
   <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Vue%203%20%2B%20mpv-orange?style=flat-square" alt="ساخته‌شده با Tauri، Vue و mpv" />
   <img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="مجوز" />
@@ -156,7 +156,7 @@
 <a id="installation"></a>
 ## نصب
 
-نصب‌کننده‌ها و آرشیوهای پرتابل را از [صفحه‌ی Releases](https://github.com/Amirmkf/soia/releases) دانلود کنید.
+نصب‌کننده‌ها و آرشیوهای پرتابل را از [صفحه‌ی Releases](https://github.com/Amirmkf/nira/releases) دانلود کنید.
 
 | پلتفرم | نیازمندی | دانلود |
 | :--- | :--- | :--- |
@@ -195,7 +195,7 @@ sudo dnf install --allowerasing ./Nira-*.rpm
 > [!NOTE]
 > نام وابستگی‌های فایل `.deb` همان sonameهای FFmpeg 6 و `libmpv2` هستند و روی Ubuntu 24.04+ و Debian 13 حل می‌شوند. روی توزیع‌هایی که هنوز FFmpeg 5 دارند (Ubuntu 22.04، Debian 12)، `apt` بسته‌هایی مانند `libavformat60` را قابل تأمین نمی‌داند — در آن صورت بسته را از سورس برای همان توزیع بسازید (بخش [توسعه](#development) را ببینید).
 
-بسته‌های Homebrew cask و winget فقط برای Soia‌ی بالادستی منتشر می‌شوند، بنابراین این فورک از GitHub Releases استفاده می‌کند؛ برای ساخت بسته‌ها توسط خودتان از دستورهای بخش [توسعه](#development) استفاده کنید.
+بسته‌های Homebrew cask و winget فقط برای Nira‌ی بالادستی منتشر می‌شوند، بنابراین این فورک از GitHub Releases استفاده می‌کند؛ برای ساخت بسته‌ها توسط خودتان از دستورهای بخش [توسعه](#development) استفاده کنید.
 
 ---
 
@@ -241,7 +241,7 @@ sudo dnf install --allowerasing ./Nira-*.rpm
 <a id="roadmap"></a>
 ## نقشه‌ی راه و گام‌های بعدی
 
-> این‌ها مواردی هستند که برای آینده برنامه‌ریزی شده یا در حال انجام‌اند. اولویت‌ها ممکن است تغییر کند — ایده‌ای دارید یا می‌خواهید کمک کنید؟ [یک Issue باز کنید](https://github.com/Amirmkf/soia/issues).
+> این‌ها مواردی هستند که برای آینده برنامه‌ریزی شده یا در حال انجام‌اند. اولویت‌ها ممکن است تغییر کند — ایده‌ای دارید یا می‌خواهید کمک کنید؟ [یک Issue باز کنید](https://github.com/Amirmkf/nira/issues).
 
 | # | مورد برنامه‌ریزی‌شده | توضیحات |
 | :-- | :----------- | :---------- |
@@ -512,9 +512,9 @@ sudo apt install -y \
 **اگر Nira را دوست دارید، به آن در GitHub یک ⭐ بدهید!**
 
 <p>
-  <a href="https://github.com/Amirmkf/soia/releases">⬇️ دانلود</a> ·
-  <a href="https://github.com/Amirmkf/soia/issues">🐞 گزارش باگ</a> ·
-  <a href="https://github.com/Amirmkf/soia">⭐ ستاره در GitHub</a>
+  <a href="https://github.com/Amirmkf/nira/releases">⬇️ دانلود</a> ·
+  <a href="https://github.com/Amirmkf/nira/issues">🐞 گزارش باگ</a> ·
+  <a href="https://github.com/Amirmkf/nira">⭐ ستاره در GitHub</a>
 </p>
 
 </div>

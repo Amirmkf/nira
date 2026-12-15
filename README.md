@@ -16,7 +16,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/github/v/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="Latest Release" />
+  <img src="https://img.shields.io/github/v/release/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="Latest Release" />
   <img src="https://img.shields.io/github/stars/Amirmkf/nira?style=flat-square&color=f59e0b" alt="Stars" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Vue%203%20%2B%20mpv-orange?style=flat-square" alt="Built with Tauri, Vue and mpv" />

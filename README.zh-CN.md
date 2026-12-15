@@ -11,13 +11,13 @@
 </p>
 
 <p>
-  <a href="https://github.com/Amirmkf/soia/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="下载最新版本" /></a>
-  <a href="https://github.com/Amirmkf/soia/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="报告 Bug" /></a>
+  <a href="https://github.com/Amirmkf/nira/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="下载最新版本" /></a>
+  <a href="https://github.com/Amirmkf/nira/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="报告 Bug" /></a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/github/v/Amirmkf/soia?style=flat-square&label=Latest%20Release&color=6366f1" alt="最新版本" />
-  <img src="https://img.shields.io/github/stars/Amirmkf/soia?style=flat-square&color=f59e0b" alt="Stars" />
+  <img src="https://img.shields.io/github/v/release/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="最新版本" />
+  <img src="https://img.shields.io/github/stars/Amirmkf/nira?style=flat-square&color=f59e0b" alt="Stars" />
   <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square" alt="平台" />
   <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Vue%203%20%2B%20mpv-orange?style=flat-square" alt="基于 Tauri、Vue 和 mpv 构建" />
   <img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="许可证" />
@@ -149,7 +149,7 @@
 
 ## 安装
 
-从[发布页面](https://github.com/Amirmkf/soia/releases)下载安装程序和便携存档。
+从[发布页面](https://github.com/Amirmkf/nira/releases)下载安装程序和便携存档。
 
 | 平台 | 要求 | 下载 |
 | :--- | :--- | :--- |
@@ -184,7 +184,7 @@ sudo dnf install --allowerasing ./Nira-*.rpm
 > [!NOTE]
 > `.deb` 中的依赖名是 FFmpeg 6 / `libmpv2` 的 soname，可在 Ubuntu 24.04+ 与 Debian 13 上解析。若发行版仍提供 FFmpeg 5（Ubuntu 22.04、Debian 12），`apt` 会报告 `libavformat60` 等依赖无法满足 — 请改为在该发行版上从源码构建（参见[开发](#开发)）。
 
-Homebrew cask 和 winget 包仅为上游 Soia 发布，因此本 Fork 仅提供 GitHub Releases；使用[开发](#开发)命令自行构建安装包。
+Homebrew cask 和 winget 包仅为上游 Nira 发布，因此本 Fork 仅提供 GitHub Releases；使用[开发](#开发)命令自行构建安装包。
 
 ---
 
@@ -226,7 +226,7 @@ Homebrew cask 和 winget 包仅为上游 Soia 发布，因此本 Fork 仅提供 
 ---
 ## 路线图与后续计划
 
-> 以下是计划或正在进行的工作。优先级可能会调整 — 有想法或想帮忙？[提交 Issue](https://github.com/Amirmkf/soia/issues)。
+> 以下是计划或正在进行的工作。优先级可能会调整 — 有想法或想帮忙？[提交 Issue](https://github.com/Amirmkf/nira/issues)。
 
 | # | 计划项 | 描述 |
 | :-- | :----------- | :---------- |
@@ -469,9 +469,9 @@ sudo apt install -y \
 **如果您喜欢 Nira，欢迎在 GitHub 上给它一颗 ⭐！**
 
 <p>
-  <a href="https://github.com/Amirmkf/soia/releases">⬇️ 下载</a> ·
-  <a href="https://github.com/Amirmkf/soia/issues">🐞 报告 Bug</a> ·
-  <a href="https://github.com/Amirmkf/soia">⭐ 在 GitHub 上加星</a>
+  <a href="https://github.com/Amirmkf/nira/releases">⬇️ 下载</a> ·
+  <a href="https://github.com/Amirmkf/nira/issues">🐞 报告 Bug</a> ·
+  <a href="https://github.com/Amirmkf/nira">⭐ 在 GitHub 上加星</a>
 </p>
 
 </div>
