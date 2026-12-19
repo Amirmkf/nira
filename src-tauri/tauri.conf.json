@@ -49,12 +49,68 @@
       "rpm": {
         "depends": []
       }
-    }
+    },
+    "fileAssociations": [
+      {
+        "ext": [
+          "mp4"
+        ],
+        "mimeType": "video/mp4"
+      },
+      {
+        "ext": [
+          "mkv"
+        ],
+        "mimeType": "video/x-matroska"
+      },
+      {
+        "ext": [
+          "webm"
+        ],
+        "mimeType": "video/webm"
+      },
+      {
+        "ext": [
+          "avi"
+        ],
+        "mimeType": "video/x-msvideo"
+      },
+      {
+        "ext": [
+          "mov"
+        ],
+        "mimeType": "video/quicktime"
+      },
+      {
+        "ext": [
+          "m4v"
+        ],
+        "mimeType": "video/x-m4v"
+      },
+      {
+        "ext": [
+          "mp3"
+        ],
+        "mimeType": "audio/mpeg"
+      },
+      {
+        "ext": [
+          "flac"
+        ],
+        "mimeType": "audio/flac"
+      },
+      {
+        "ext": [
+          "wav"
+        ],
+        "mimeType": "audio/wav"
+      }
+    ]
   },
   "plugins": {
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZFRjFGN0ExOUQ0OTVERjAKUldUd1hVbWRvZmZ4YnRNSk1jVWt6dC9nalA3cXg3RUh1SmZRc3JoS3YyZHpVVWYwbEdhTWhaY1QK",
-      "endpoints": []
+      "endpoints": ["https://github.com/Amirmkf/nira/releases/latest/download/latest.json"]
     }
   }
 }
