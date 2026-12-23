@@ -456,6 +456,16 @@ pub fn load_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<
     Ok(load_stored_setting_value(app, label)?.filter(|value| !value.is_empty()))
 }
 
+const KEEP_PITCH_SETTING_LABEL: &str = "Keep Pitch";
+
+pub fn load_pitch_correction_enabled(app: &tauri::AppHandle) -> bool {
+    load_setting_value(app, KEEP_PITCH_SETTING_LABEL)
+        .ok()
+        .flatten()
+        .map(|value| !value.eq_ignore_ascii_case("Off"))
+        .unwrap_or(true)
+}
+
 pub(crate) fn load_ytdl_path(app: &tauri::AppHandle) -> Result<Option<String>, String> {
     // An absent setting allows discovery; an explicitly empty path disables the tool.
     load_stored_setting_value(app, "NIRA_YTDL_PATH")

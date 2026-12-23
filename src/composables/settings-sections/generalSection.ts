@@ -7,6 +7,7 @@ import {
     DEFAULT_DELAY_SLIDER_MAX,
     DELAY_SLIDER_MAX_SETTING_LABEL,
     IMAGE_DISPLAY_DURATION_SETTING_LABEL,
+    KEEP_PITCH_SETTING_LABEL,
     LOG_LEVEL_SETTING_LABEL,
     MPV_CONFIG_PATH_SETTING_LABEL,
     LOG_PATH_SETTING_LABEL,
@@ -36,6 +37,7 @@ import { applyWindowDecorationsFromSettingGroups } from "../../constants/windowD
 import {
     applyImageDisplayDuration,
     applyLoggingSettings,
+    applyPitchCorrectionSetting,
     applyProxySettings,
     applyStreamProxySettings,
     applyYtdlSettings,
@@ -282,6 +284,17 @@ const findImageDisplayDurationItem = (groups: SettingGroup[]) => {
     return item?.type === "slider" ? item : undefined;
 };
 
+const findKeepPitchItem = (groups: SettingGroup[]) => {
+    const item = groups
+        .flatMap((group) => group.items)
+        .find(
+            (candidate) =>
+                candidate.type === "toggle" &&
+                candidate.label === KEEP_PITCH_SETTING_LABEL,
+        );
+    return item?.type === "toggle" ? item : undefined;
+};
+
 const findParallelDownloadItem = (groups: SettingGroup[]) => {
     const item = groups
         .flatMap((group) => group.items)
@@ -328,6 +341,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
     let lastAppliedYtdlRequestKey: string | null = null;
     let lastAppliedProxyRequestKey: string | null = null;
     let lastAppliedImageDurationRequestKey: string | null = null;
+    let lastAppliedPitchCorrectionKey: string | null = null;
     let lastAppliedStreamProxyRequestKey: string | null = null;
     let lastWallpaperModeValue: string | null = null;
     let lastMpvConfigPathValue: string | null = null;
@@ -635,6 +649,16 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         }, STREAM_PROXY_APPLY_DELAY_MS);
     };
 
+    const applyPitchCorrectionOptions = async (groups: SettingGroup[]) => {
+        const item = findKeepPitchItem(groups);
+        const requestKey = item?.value ?? "Off";
+        if (requestKey === lastAppliedPitchCorrectionKey) return;
+
+        const applied = await applyPitchCorrectionSetting(requestKey === "On");
+        if (!applied) return;
+        lastAppliedPitchCorrectionKey = requestKey;
+    };
+
     const initializeStorageBackedOptions = async (groups: SettingGroup[], discoverYtdlPath = false) => {
         await Promise.all([
             applyLoggingOptions(groups),
@@ -642,6 +666,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
             applyProxyOptions(groups),
             applyImageDurationOptions(groups),
             applyStreamProxyOptions(groups),
+            applyPitchCorrectionOptions(groups),
         ]);
     };
 
@@ -763,6 +788,7 @@ export const useGeneralSettingsSection = (isWindowsPlatform: boolean) => {
         scheduleApplyProxyOptions();
         scheduleApplyImageDurationOptions();
         scheduleApplyStreamProxyOptions();
+        void applyPitchCorrectionOptions(settingGroups.value);
         void maybePromptWallpaperModeRestart();
         void maybePromptMpvConfigRestart();
     };

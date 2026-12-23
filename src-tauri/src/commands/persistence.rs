@@ -631,6 +631,21 @@ pub(crate) fn apply_proxy_settings(
 }
 
 #[tauri::command]
+pub(crate) fn apply_playback_pitch_correction(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    with_mpv(&state, |mpv_guard| {
+        mpv_set_option_string_checked(
+            mpv_guard,
+            "audio-pitch-correction",
+            if enabled { "yes" } else { "no" },
+        )
+    })?;
+    Ok(enabled)
+}
+
+#[tauri::command]
 pub(crate) fn apply_stream_proxy_settings(
     parallel_download_enabled: Option<bool>,
 ) -> Result<StreamProxySettingsState, String> {

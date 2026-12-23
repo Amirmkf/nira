@@ -18,6 +18,7 @@ pub(crate) fn apply_to_mpv(
     mpv: &MpvHandle,
     settings: &AudioSettings,
     reset_speed: bool,
+    pitch_correction: bool,
 ) -> Result<(), String> {
     let options = build_mpv_options(settings);
     set_property(mpv, "audio-fallback-to-null", "yes")?;
@@ -38,7 +39,11 @@ pub(crate) fn apply_to_mpv(
     )?;
     set_property(mpv, "audio-channels", options.audio_channels)?;
     set_property(mpv, "ad-lavc-downmix", "yes")?;
-    set_property(mpv, "audio-pitch-correction", "yes")?;
+    set_property(
+        mpv,
+        "audio-pitch-correction",
+        if pitch_correction { "yes" } else { "no" },
+    )?;
 
     if options.passthrough {
         set_property(mpv, "af", "")?;

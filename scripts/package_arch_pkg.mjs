@@ -249,6 +249,32 @@ function extractDeb(debPath, workDir) {
   return { controlRoot, dataRoot };
 }
 
+const DEB_BUNDLE_TYPE_MARKER = "__TAURI_BUNDLE_TYPE_VAR_DEB";
+const PACMAN_BUNDLE_TYPE_MARKER = "__TAURI_BUNDLE_TYPE_VAR_PAC";
+
+function patchBundleTypeToPacman(binaryPath) {
+  const binary = readFileSync(binaryPath);
+  const from = Buffer.from(DEB_BUNDLE_TYPE_MARKER, "utf8");
+  const to = Buffer.from(PACMAN_BUNDLE_TYPE_MARKER, "utf8");
+  let replaced = 0;
+  let index = binary.indexOf(from);
+  while (index !== -1) {
+    to.copy(binary, index);
+    replaced += 1;
+    index = binary.indexOf(from, index + 1);
+  }
+  if (replaced === 0) {
+    if (!binary.includes(Buffer.from(PACMAN_BUNDLE_TYPE_MARKER, "utf8"))) {
+      console.warn(
+          "[WARN] Could not mark the Arch package binary as a pacman bundle; in-app updates will use the portable archive instead."
+      );
+    }
+    return;
+  }
+  writeFileSync(binaryPath, binary);
+  console.log(`[INFO] Marked Arch package binary as a pacman bundle (${replaced} marker).`);
+}
+
 function directorySizeKb(dirPath) {
   const out = runOrThrowOnce("du", ["-sk", dirPath], undefined).trim();
   const kb = out.split(/\s+/)[0];
@@ -390,6 +416,7 @@ try {
       throw new Error(`[ERROR] ${debPath} does not contain usr/bin/${pkgName}.`);
     }
     chmodSync(binaryPath, 0o755);
+    patchBundleTypeToPacman(binaryPath);
 
     writePkgInfo({ dataRoot, control, pkgName, pkgVersion, arch });
     const mtree = writeMtree(dataRoot);

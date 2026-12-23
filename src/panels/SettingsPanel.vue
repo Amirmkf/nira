@@ -51,6 +51,8 @@ const {
     updateStatusText,
     shouldShowUpdateHint,
     updateHintText,
+    shouldShowUpdateError,
+    updateErrorText,
     isApplyingMediaAssociation,
     setMediaAssociationToNira,
     installUpdate,
@@ -404,6 +406,13 @@ onBeforeUnmount(() => {
                     <div class="panel__update-status-text">{{ tr(updateStatusText) }}</div>
                 </div>
                 <div v-if="shouldShowUpdateButton" class="panel__update-action-wrap">
+                    <span
+                        v-if="shouldShowUpdateError"
+                        class="panel__update-hint panel__update-hint--error"
+                        :title="tr(updateErrorText)"
+                        >
+                        {{ tr(updateErrorText) }}
+                    </span>
                     <span
                         v-if="shouldShowUpdateHint"
                         class="panel__update-hint"

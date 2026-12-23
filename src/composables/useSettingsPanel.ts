@@ -228,6 +228,8 @@ export const useSettingsPanel = () => {
         updateStatusText: update.updateStatusText,
         shouldShowUpdateHint: update.shouldShowUpdateHint,
         updateHintText: update.updateHintText,
+        shouldShowUpdateError: update.shouldShowUpdateError,
+        updateErrorText: update.updateErrorText,
         mediaAssociationSummary: mediaAssociation.mediaAssociationSummary,
         mediaAssociationMessage: mediaAssociation.mediaAssociationMessage,
         isCheckingMediaAssociation: mediaAssociation.isCheckingMediaAssociation,

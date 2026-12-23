@@ -101,6 +101,13 @@
     white-space: nowrap;
 }
 
+.panel__update-hint--error {
+    max-width: 360px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--danger-color);
+}
+
 .panel__toolbar {
     display: grid;
     grid-template-columns: minmax(160px, 240px) 1fr auto;

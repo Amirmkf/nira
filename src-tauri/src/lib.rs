@@ -677,6 +677,7 @@ pub fn run() {
             commands::persistence::apply_ytdl_settings,
             commands::persistence::apply_proxy_settings,
             commands::persistence::apply_stream_proxy_settings,
+            commands::persistence::apply_playback_pitch_correction,
             commands::audio::get_audio_settings,
             commands::audio::apply_audio_settings,
             commands::audio::get_audio_devices,
@@ -690,6 +691,8 @@ pub fn run() {
             commands::persistence::set_media_association_to_nira,
             check_update::has_available_update,
             check_update::should_use_embedded_update_install,
+            check_update::get_update_install_mode,
+            check_update::download_and_install_linux_update,
             check_update::consume_pending_update_note_prompt
         ])
         .build(tauri::generate_context!())

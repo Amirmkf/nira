@@ -2,7 +2,7 @@ import { computed, ref } from "vue";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 import { isTauriRuntime } from "../../utils/tauriRuntime";
 import {
@@ -16,6 +16,12 @@ type UpdateButtonPhase =
     | "downloading"
     | "installing"
     | "failed";
+
+type UpdateInstallMode =
+    | "embedded"
+    | "linux-portable"
+    | "linux-pacman"
+    | "none";
 
 const formatByteSize = (bytes: number): string => {
     if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
@@ -37,6 +43,8 @@ const isUpdateBusyPhase = (phase: UpdateButtonPhase): boolean =>
 let cachedAvailableUpdateVersion: string | null = null;
 let cachedAvailableUpdateResource: Update | null = null;
 let updateWorkflowPromise: Promise<void> | null = null;
+let retryInstallUpdate: Update | null = null;
+let retryInstallMode: UpdateInstallMode | null = null;
 let resolveAvailableUpdatePromise: Promise<void> | null = null;
 let sharedUnlistenUpdateAvailable: UnlistenFn | null = null;
 let sharedListenerSetupPromise: Promise<void> | null = null;
@@ -50,6 +58,7 @@ const sharedUpdateProgressDownloadedBytes = ref(0);
 const sharedUpdateDownloadSpeedBytesPerSec = ref<number | null>(null);
 const sharedUpdateLastProgressAtMs = ref<number | null>(null);
 const sharedUpdateLastProgressBytes = ref(0);
+const sharedUpdateErrorMessage = ref<string | null>(null);
 
 export const useUpdateSection = () => {
     const hasAvailableUpdate = sharedHasAvailableUpdate;
@@ -207,6 +216,16 @@ export const useUpdateSection = () => {
             updateButtonPhase.value === "installing",
     );
 
+    const shouldShowUpdateError = computed(
+        () =>
+            updateButtonPhase.value === "failed" &&
+            Boolean(sharedUpdateErrorMessage.value),
+    );
+
+    const updateErrorText = computed(
+        () => sharedUpdateErrorMessage.value ?? "",
+    );
+
     const updateDownloadPercent = computed(() => {
         if (updateButtonPhase.value !== "downloading") return null;
         const total = updateProgressTotalBytes.value;
@@ -239,7 +258,10 @@ export const useUpdateSection = () => {
     });
 
     const shouldShowUpdateHint = computed(
-        () => hasAvailableUpdate.value && !isUpdateBusyPhase(updateButtonPhase.value),
+        () =>
+            hasAvailableUpdate.value &&
+            !isUpdateBusyPhase(updateButtonPhase.value) &&
+            !shouldShowUpdateError.value,
     );
 
     const updateHintText = computed(() => {
@@ -250,6 +272,164 @@ export const useUpdateSection = () => {
         return "New version is available!";
     });
 
+    const resetUpdateProgress = () => {
+        updateProgressTotalBytes.value = null;
+        updateProgressDownloadedBytes.value = 0;
+        updateDownloadSpeedBytesPerSec.value = null;
+        updateLastProgressAtMs.value = null;
+        updateLastProgressBytes.value = 0;
+    };
+
+    const handleDownloadEvent = (event: DownloadEvent) => {
+        if (event.event === "Started") {
+            const contentLength = event.data.contentLength;
+            if (
+                typeof contentLength === "number" &&
+                Number.isFinite(contentLength) &&
+                contentLength > 0
+            ) {
+                updateProgressTotalBytes.value = contentLength;
+            } else {
+                updateProgressTotalBytes.value = null;
+            }
+            updateProgressDownloadedBytes.value = 0;
+            updateDownloadSpeedBytesPerSec.value = null;
+            updateLastProgressAtMs.value = Date.now();
+            updateLastProgressBytes.value = 0;
+            return;
+        }
+        if (event.event === "Progress") {
+            const chunkLength = event.data.chunkLength;
+            if (
+                typeof chunkLength === "number" &&
+                Number.isFinite(chunkLength) &&
+                chunkLength > 0
+            ) {
+                const nextValue = updateProgressDownloadedBytes.value + chunkLength;
+                const total = updateProgressTotalBytes.value;
+                updateProgressDownloadedBytes.value =
+                    total && total > 0 ? Math.min(nextValue, total) : nextValue;
+            }
+
+            const now = Date.now();
+            const lastAt = updateLastProgressAtMs.value;
+            const lastBytes = updateLastProgressBytes.value;
+            if (lastAt && now > lastAt) {
+                const bytesDelta = updateProgressDownloadedBytes.value - lastBytes;
+                const timeDeltaSec = (now - lastAt) / 1000;
+                if (bytesDelta > 0 && timeDeltaSec > 0) {
+                    const instantSpeed = bytesDelta / timeDeltaSec;
+                    const previous = updateDownloadSpeedBytesPerSec.value;
+                    updateDownloadSpeedBytesPerSec.value =
+                        previous && Number.isFinite(previous)
+                            ? previous * 0.7 + instantSpeed * 0.3
+                            : instantSpeed;
+                }
+            }
+            updateLastProgressAtMs.value = now;
+            updateLastProgressBytes.value = updateProgressDownloadedBytes.value;
+            return;
+        }
+        if (event.event === "Finished") {
+            const total = updateProgressTotalBytes.value;
+            if (total && total > 0) {
+                updateProgressDownloadedBytes.value = total;
+            }
+            updateDownloadSpeedBytesPerSec.value = null;
+        }
+    };
+
+    const formatUpdateError = (error: unknown): string => {
+        const raw =
+            error instanceof Error
+                ? error.message
+                : typeof error === "string"
+                  ? error
+                  : error == null
+                    ? ""
+                    : String(error);
+        const detail = raw.trim();
+        const prefix = translateSettingsText(getSettingsLocale(), "Update failed");
+        return detail ? `${prefix}: ${detail}` : prefix;
+    };
+
+    const promptRelaunchAfterInstall = async () => {
+        try {
+            const shouldRelaunch = await confirm(
+                translateSettingsText(
+                    getSettingsLocale(),
+                    "Update installed. Restart now to apply the new version?",
+                ),
+                {
+                    title: translateSettingsText(getSettingsLocale(), "Restart Required"),
+                    kind: "info",
+                    okLabel: translateSettingsText(getSettingsLocale(), "Restart now"),
+                    cancelLabel: translateSettingsText(getSettingsLocale(), "Later"),
+                },
+            );
+            if (shouldRelaunch) {
+                await relaunch();
+            }
+        } catch {
+            // Update already installed; ignore prompt failures.
+        }
+    };
+
+    const runEmbeddedInstall = async (update: Update) => {
+        updateButtonPhase.value = "installing";
+        await update.install();
+        retryInstallUpdate = null;
+        retryInstallMode = null;
+        sharedUpdateErrorMessage.value = null;
+        await closeUpdateResource(update);
+        await setAvailableUpdateResource(null);
+        updateButtonPhase.value = "idle";
+        await promptRelaunchAfterInstall();
+    };
+
+    const runEmbeddedDownloadAndInstall = async (update: Update) => {
+        hasAvailableUpdate.value = true;
+        availableUpdateVersion.value = update.version?.trim() || null;
+        updateButtonPhase.value = "downloading";
+        resetUpdateProgress();
+        await update.download(handleDownloadEvent);
+        updateButtonPhase.value = "installing";
+        try {
+            await runEmbeddedInstall(update);
+        } catch (error) {
+            // Keep the downloaded package so Retry installs without downloading again.
+            retryInstallUpdate = update;
+            retryInstallMode = "embedded";
+            throw error;
+        }
+    };
+
+    const runExternalInstall = async () => {
+        const cachedUpdate = consumeAvailableUpdateResource();
+        try {
+            updateButtonPhase.value = "downloading";
+            resetUpdateProgress();
+            const channel = new Channel<DownloadEvent>();
+            channel.onmessage = (event) => {
+                if (event.event === "Finished") {
+                    updateButtonPhase.value = "installing";
+                }
+                handleDownloadEvent(event);
+            };
+            await invoke("download_and_install_linux_update", {
+                onEvent: channel,
+            });
+            retryInstallUpdate = null;
+            retryInstallMode = null;
+            sharedUpdateErrorMessage.value = null;
+            await setAvailableUpdateResource(null);
+            updateButtonPhase.value = "idle";
+            await promptRelaunchAfterInstall();
+        } finally {
+            await closeUpdateResource(cachedUpdate);
+        }
+    };
+
     const installUpdate = async () => {
         if (isUpdateBusyPhase(updateButtonPhase.value)) return;
         if (updateWorkflowPromise) {
@@ -258,160 +438,80 @@ export const useUpdateSection = () => {
         }
 
         updateWorkflowPromise = (async () => {
-            let allowEmbeddedInstall = true;
+            sharedUpdateErrorMessage.value = null;
+
+            let mode: UpdateInstallMode = "embedded";
             try {
-                allowEmbeddedInstall = await invoke<boolean>(
-                    "should_use_embedded_update_install",
-                );
+                const resolved = await invoke<string>("get_update_install_mode");
+                if (
+                    resolved === "embedded" ||
+                    resolved === "linux-portable" ||
+                    resolved === "linux-pacman" ||
+                    resolved === "none"
+                ) {
+                    mode = resolved;
+                }
             } catch {
-                allowEmbeddedInstall = true;
+                mode = "embedded";
             }
-            if (!allowEmbeddedInstall) {
+            if (mode === "none") {
                 updateButtonPhase.value = "idle";
                 return;
             }
 
-            updateProgressTotalBytes.value = null;
-            updateProgressDownloadedBytes.value = 0;
-            updateDownloadSpeedBytesPerSec.value = null;
-            updateLastProgressAtMs.value = null;
-            updateLastProgressBytes.value = 0;
+            resetUpdateProgress();
+            let lastKnownVersion: string | null =
+                retryInstallUpdate?.version?.trim() ||
+                cachedAvailableUpdateResource?.version?.trim() ||
+                availableUpdateVersion.value ||
+                null;
 
-            const runDownloadAndInstall = async (update: Update) => {
-                hasAvailableUpdate.value = true;
-                availableUpdateVersion.value = update.version?.trim() || null;
-                updateButtonPhase.value = "downloading";
-                await update.download((event: DownloadEvent) => {
-                    if (event.event === "Started") {
-                        const contentLength = event.data.contentLength;
-                        if (
-                            typeof contentLength === "number" &&
-                            Number.isFinite(contentLength) &&
-                            contentLength > 0
-                        ) {
-                            updateProgressTotalBytes.value = contentLength;
-                        } else {
-                            updateProgressTotalBytes.value = null;
-                        }
-                        updateProgressDownloadedBytes.value = 0;
-                        updateDownloadSpeedBytesPerSec.value = null;
-                        updateLastProgressAtMs.value = Date.now();
-                        updateLastProgressBytes.value = 0;
-                        return;
-                    }
-                    if (event.event === "Progress") {
-                        const chunkLength = event.data.chunkLength;
-                        if (
-                            typeof chunkLength === "number" &&
-                            Number.isFinite(chunkLength) &&
-                            chunkLength > 0
-                        ) {
-                            const nextValue = updateProgressDownloadedBytes.value + chunkLength;
-                            const total = updateProgressTotalBytes.value;
-                            updateProgressDownloadedBytes.value =
-                                total && total > 0 ? Math.min(nextValue, total) : nextValue;
-                        }
-
-                        const now = Date.now();
-                        const lastAt = updateLastProgressAtMs.value;
-                        const lastBytes = updateLastProgressBytes.value;
-                        if (lastAt && now > lastAt) {
-                            const bytesDelta = updateProgressDownloadedBytes.value - lastBytes;
-                            const timeDeltaSec = (now - lastAt) / 1000;
-                            if (bytesDelta > 0 && timeDeltaSec > 0) {
-                                const instantSpeed = bytesDelta / timeDeltaSec;
-                                const previous = updateDownloadSpeedBytesPerSec.value;
-                                updateDownloadSpeedBytesPerSec.value =
-                                    previous && Number.isFinite(previous)
-                                        ? previous * 0.7 + instantSpeed * 0.3
-                                        : instantSpeed;
-                            }
-                        }
-                        updateLastProgressAtMs.value = now;
-                        updateLastProgressBytes.value = updateProgressDownloadedBytes.value;
-                        return;
-                    }
-                    if (event.event === "Finished") {
-                        const total = updateProgressTotalBytes.value;
-                        if (total && total > 0) {
-                            updateProgressDownloadedBytes.value = total;
-                        }
-                        updateDownloadSpeedBytesPerSec.value = null;
-                    }
-                });
-                updateButtonPhase.value = "installing";
-                await update.install();
+            // Retry only the install step when the package is already downloaded.
+            if (mode === "embedded" && retryInstallUpdate && retryInstallMode === "embedded") {
                 try {
-                    const shouldRelaunch = await confirm(
-                        translateSettingsText(
-                            getSettingsLocale(),
-                            "Update installed. Restart now to apply the new version?",
-                        ),
-                        {
-                            title: translateSettingsText(getSettingsLocale(), "Restart Required"),
-                            kind: "info",
-                            okLabel: translateSettingsText(getSettingsLocale(), "Restart now"),
-                            cancelLabel: translateSettingsText(getSettingsLocale(), "Later"),
-                        },
-                    );
-                    if (shouldRelaunch) {
-                        await relaunch();
-                    }
-                } catch {
-                    // Update already installed; ignore prompt failures.
+                    await runEmbeddedInstall(retryInstallUpdate);
+                    return;
+                } catch (error) {
+                    updateButtonPhase.value = "failed";
+                    sharedUpdateErrorMessage.value = formatUpdateError(error);
+                    return;
                 }
-            };
-
-            let primaryUpdate = consumeAvailableUpdateResource();
-            let lastKnownVersion: string | null = primaryUpdate?.version?.trim() || null;
+            }
 
             try {
-                if (!primaryUpdate) {
-                    updateButtonPhase.value = "checking";
-                    primaryUpdate = await check();
-                }
-                if (!primaryUpdate) {
-                    await setAvailableUpdateResource(null);
-                    updateButtonPhase.value = "idle";
-                    return;
-                }
-
-                lastKnownVersion = primaryUpdate.version?.trim() || lastKnownVersion;
-
-                try {
-                    await runDownloadAndInstall(primaryUpdate);
-                    closeUpdateResource(primaryUpdate);
-                    await setAvailableUpdateResource(null);
-                    updateButtonPhase.value = "idle";
-                    return;
-                } catch {
-                    closeUpdateResource(primaryUpdate);
-                    updateButtonPhase.value = "checking";
-                    const fallbackUpdate = await check();
-                    if (!fallbackUpdate) {
+                if (mode === "embedded") {
+                    let update = consumeAvailableUpdateResource();
+                    if (!update) {
+                        updateButtonPhase.value = "checking";
+                        update = await check();
+                    }
+                    if (!update) {
                         await setAvailableUpdateResource(null);
                         updateButtonPhase.value = "idle";
                         return;
                     }
-                    lastKnownVersion = fallbackUpdate.version?.trim() || lastKnownVersion;
+                    lastKnownVersion = update.version?.trim() || lastKnownVersion;
                     try {
-                        await runDownloadAndInstall(fallbackUpdate);
-                        closeUpdateResource(fallbackUpdate);
-                        await setAvailableUpdateResource(null);
-                        updateButtonPhase.value = "idle";
-                        return;
-                    } catch {
-                        closeUpdateResource(fallbackUpdate);
-                        hasAvailableUpdate.value = true;
-                        availableUpdateVersion.value = lastKnownVersion;
-                        updateButtonPhase.value = "failed";
-                        return;
+                        await runEmbeddedDownloadAndInstall(update);
+                    } catch (error) {
+                        if (!retryInstallUpdate) {
+                            await closeUpdateResource(update);
+                        }
+                        throw error;
                     }
+                    return;
                 }
-            } catch {
+
+                hasAvailableUpdate.value = true;
+                if (lastKnownVersion) {
+                    availableUpdateVersion.value = lastKnownVersion;
+                }
+                await runExternalInstall();
+            } catch (error) {
                 hasAvailableUpdate.value = true;
                 availableUpdateVersion.value = lastKnownVersion;
                 updateButtonPhase.value = "failed";
+                sharedUpdateErrorMessage.value = formatUpdateError(error);
             }
         })();
 
@@ -444,6 +544,8 @@ export const useUpdateSection = () => {
         updateStatusText,
         shouldShowUpdateHint,
         updateHintText,
+        shouldShowUpdateError,
+        updateErrorText,
         loadUpdateAvailability,
         setupUpdateAvailabilityListener,
         installUpdate,

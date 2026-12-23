@@ -17,14 +17,16 @@ pub(crate) fn apply_audio_settings(
 ) -> Result<AudioSettings, String> {
     let settings = settings.normalized();
     let previous_settings = state.audio_output.settings();
+    let pitch_correction =
+        crate::store::ui_state_store::load_pitch_correction_enabled(&app);
     state.audio_output.set_settings(settings.clone());
 
     if let Err(error) = with_mpv(&state, |mpv| {
-        audio_output::apply_to_mpv(mpv, &settings, true)
+        audio_output::apply_to_mpv(mpv, &settings, true, pitch_correction)
     }) {
         state.audio_output.set_settings(previous_settings.clone());
         if let Err(rollback_error) = with_mpv(&state, |mpv| {
-            audio_output::apply_to_mpv(mpv, &previous_settings, true)
+            audio_output::apply_to_mpv(mpv, &previous_settings, true, pitch_correction)
         }) {
             log::error!(
                 "failed to restore the previous audio route after {error}: {rollback_error}"

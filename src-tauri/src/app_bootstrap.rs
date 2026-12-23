@@ -402,6 +402,22 @@ fn configure_mpv_startup(app: &tauri::App) -> Result<(), Box<dyn Error>> {
         warn!("Failed to apply default playback speed: {error}");
     }
 
+    let pitch_correction = if state.audio_output.settings().passthrough_enabled() {
+        true
+    } else {
+        ui_state_store::load_pitch_correction_enabled(&app.handle())
+    };
+    if let Err(error) = crate::mpv_command_checked(
+        &mpv_guard,
+        &[
+            "set",
+            "audio-pitch-correction",
+            if pitch_correction { "yes" } else { "no" },
+        ],
+    ) {
+        warn!("Failed to apply pitch correction setting: {error}");
+    }
+
     if let Ok(data_dir) = app.path().app_local_data_dir() {
         let screenshot_dir = data_dir.join("screenshots");
         let _ = fs::create_dir_all(&screenshot_dir);

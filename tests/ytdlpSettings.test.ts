@@ -49,6 +49,7 @@ const fixture = async (hasStoredPath = true) => {
     applyProxySettings: async () => null,
     applyImageDisplayDuration: async () => null,
     applyStreamProxySettings: async () => null,
+    applyPitchCorrectionSetting: async () => true,
     openLogDirectory: async () => {},
     saveUiState: async () => {},
   };

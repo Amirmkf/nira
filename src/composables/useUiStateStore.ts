@@ -145,6 +145,17 @@ export const applyStreamProxySettings = async (
     }
 };
 
+export const applyPitchCorrectionSetting = async (
+    enabled: boolean,
+): Promise<boolean> => {
+    try {
+        await invoke("apply_playback_pitch_correction", { enabled });
+        return true;
+    } catch {
+        return false;
+    }
+};
+
 export const applyImageDisplayDuration = async (
     seconds: number,
 ): Promise<boolean> => {
