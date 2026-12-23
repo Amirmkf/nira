@@ -126,19 +126,19 @@ const updateProtocolSelectMenuPosition = () => {
 
     protocolSelectMenuStyle.value = shouldOpenTop
         ? {
-              ...menuThemeVars,
-              left: `${rect.left}px`,
-              width: `${rect.width}px`,
-              bottom: `${viewportHeight - rect.top + gap}px`,
-              maxHeight: `${maxHeight}px`,
-          }
+            ...menuThemeVars,
+            left: `${rect.left}px`,
+            width: `${rect.width}px`,
+            bottom: `${viewportHeight - rect.top + gap}px`,
+            maxHeight: `${maxHeight}px`,
+        }
         : {
-              ...menuThemeVars,
-              left: `${rect.left}px`,
-              width: `${rect.width}px`,
-              top: `${rect.bottom + gap}px`,
-              maxHeight: `${maxHeight}px`,
-          };
+            ...menuThemeVars,
+            left: `${rect.left}px`,
+            width: `${rect.width}px`,
+            top: `${rect.bottom + gap}px`,
+            maxHeight: `${maxHeight}px`,
+        };
 };
 
 const openProtocolSelect = () => {
@@ -248,13 +248,13 @@ onBeforeUnmount(() => {
         v-if="props.open"
         class="network-modal__backdrop"
         @click="emit('close')"
-    ></div>
+        ></div>
     <div v-if="props.open" class="network-modal ui-surface">
         <div class="network-modal__title">
             {{
-                props.isEditingConnection
-                ? `${tr("Edit")} ${props.selectedProtocolLabel} ${tr("Connection")}`
-                : `${tr("Add")} ${props.selectedProtocolLabel} ${tr("Connection")}`
+            props.isEditingConnection
+            ? `${tr("Edit")} ${props.selectedProtocolLabel} ${tr("Connection")}`
+            : `${tr("Add")} ${props.selectedProtocolLabel} ${tr("Connection")}`
             }}
         </div>
         <div class="network-modal__form">
@@ -265,7 +265,7 @@ onBeforeUnmount(() => {
                     :class="{
                         'panel__custom-select--open': isProtocolSelectOpen,
                     }"
-                >
+                    >
                     <button
                         ref="protocolSelectTrigger"
                         type="button"
@@ -274,7 +274,7 @@ onBeforeUnmount(() => {
                         aria-haspopup="listbox"
                         @click="toggleProtocolSelect"
                         @keydown="onProtocolSelectKeydown"
-                    >
+                        >
                         <span class="panel__custom-select-value">
                             {{ selectedProtocolOptionLabel }}
                         </span>
@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
                             :style="protocolSelectMenuStyle"
                             role="listbox"
                             :aria-label="tr('Protocol')"
-                        >
+                            >
                             <button
                                 v-for="(option, optionIndex) in props.protocolOptions"
                                 :key="option.value"
@@ -307,7 +307,7 @@ onBeforeUnmount(() => {
                                 :aria-selected="option.value === props.createForm.protocol"
                                 @mouseenter="activeProtocolOptionIndex = optionIndex"
                                 @click="chooseProtocolOption(option)"
-                            >
+                                >
                                 {{ option.label }}
                             </button>
                         </div>
@@ -320,8 +320,11 @@ onBeforeUnmount(() => {
                     v-model="props.createForm.label"
                     class="panel__input panel__input--path network-modal__input"
                     type="text"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
                     :placeholder="tr('Optional (auto fill)')"
-                />
+                    />
             </label>
 
             <template v-if="props.isSmbProtocol">
@@ -331,8 +334,11 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.host"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         placeholder="192.168.31.33"
-                    />
+                        />
                 </label>
                 <label class="network-modal__field">
                     <span>{{ tr("Share (optional)") }}</span>
@@ -340,8 +346,11 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.share"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="tr('Leave empty to browse shares')"
-                    />
+                        />
                 </label>
             </template>
 
@@ -352,8 +361,11 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.host"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         placeholder="192.168.31.50"
-                    />
+                        />
                 </label>
                 <label class="network-modal__field">
                     <span>{{ tr("Port") }}</span>
@@ -363,7 +375,7 @@ onBeforeUnmount(() => {
                         type="text"
                         inputmode="numeric"
                         placeholder="21"
-                    />
+                        />
                 </label>
             </template>
 
@@ -374,8 +386,11 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.baseUrl"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="props.serverFieldPlaceholder"
-                    />
+                        />
                 </label>
             </template>
 
@@ -386,8 +401,11 @@ onBeforeUnmount(() => {
                         v-model="props.createForm.username"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="tr('Optional')"
-                    />
+                        />
                 </label>
                 <label class="network-modal__field">
                     <span>{{ tr("Password") }}</span>
@@ -396,19 +414,22 @@ onBeforeUnmount(() => {
                         class="panel__input panel__input--path network-modal__input"
                         type="password"
                         :placeholder="tr('Optional')"
-                    />
+                        />
                 </label>
                 <label
                     v-if="props.isSmbProtocol"
                     class="network-modal__field"
-                >
+                    >
                     <span>{{ tr("Group") }}</span>
                     <input
                         v-model="props.createForm.group"
                         class="panel__input panel__input--path network-modal__input"
                         type="text"
+                        autocapitalize="none"
+                        autocorrect="off"
+                        spellcheck="false"
                         :placeholder="tr('Optional')"
-                    />
+                        />
                 </label>
             </template>
             <label class="network-modal__field">
@@ -417,8 +438,11 @@ onBeforeUnmount(() => {
                     v-model="props.createForm.defaultPath"
                     class="panel__input panel__input--path network-modal__input"
                     type="text"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
                     placeholder="/"
-                />
+                    />
             </label>
         </div>
         <div v-if="props.createError" class="network-modal__error">
@@ -430,7 +454,7 @@ onBeforeUnmount(() => {
                 type="button"
                 :disabled="props.isCreatingConnection"
                 @click="emit('close')"
-            >
+                >
                 {{ tr("Cancel") }}
             </button>
             <button
@@ -438,13 +462,13 @@ onBeforeUnmount(() => {
                 type="button"
                 :disabled="props.isCreatingConnection"
                 @click="emit('submit')"
-            >
+                >
                 {{
-                    props.isCreatingConnection
-                        ? tr("Saving...")
-                        : props.isEditingConnection
-                          ? tr("Save")
-                          : tr("Create")
+                props.isCreatingConnection
+                ? tr("Saving...")
+                : props.isEditingConnection
+                ? tr("Save")
+                : tr("Create")
                 }}
             </button>
         </div>

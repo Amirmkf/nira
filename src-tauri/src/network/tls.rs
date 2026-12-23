@@ -38,7 +38,7 @@ impl ServerCertVerifier for PinnedCertificateVerifier {
         } else {
             Err(RustlsError::General(
                 "the server certificate no longer matches the certificate saved for this connection"
-                    .to_string(),
+                .to_string(),
             ))
         }
     }
@@ -73,8 +73,8 @@ impl ServerCertVerifier for PinnedCertificateVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        .signature_verification_algorithms
+        .supported_schemes()
     }
 }
 
@@ -84,15 +84,15 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
         return Err("saved TLS certificate is invalid".to_string());
     }
     value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let pair = std::str::from_utf8(pair)
-                .map_err(|_| "saved TLS certificate is invalid".to_string())?;
-            u8::from_str_radix(pair, 16)
-                .map_err(|_| "saved TLS certificate is invalid".to_string())
-        })
-        .collect()
+    .as_bytes()
+    .chunks_exact(2)
+    .map(|pair| {
+        let pair = std::str::from_utf8(pair)
+            .map_err(|_| "saved TLS certificate is invalid".to_string())?;
+        u8::from_str_radix(pair, 16)
+        .map_err(|_| "saved TLS certificate is invalid".to_string())
+    })
+    .collect()
 }
 
 fn encode_hex(value: &[u8]) -> String {
@@ -110,14 +110,14 @@ fn pinned_tls_config(certificate_hex: &str) -> Result<rustls::ClientConfig, Stri
         certificate: decode_hex(certificate_hex)?,
     };
     rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|error| error.to_string())
-        .map(|builder| {
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
-                .with_no_client_auth()
-        })
+    .with_safe_default_protocol_versions()
+    .map_err(|error| error.to_string())
+    .map(|builder| {
+        builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth()
+    })
 }
 
 fn contains_certificate_error(error: &(dyn StdError + 'static), depth: usize) -> bool {
@@ -139,8 +139,8 @@ fn contains_certificate_error(error: &(dyn StdError + 'static), depth: usize) ->
         }
     }
     error
-        .source()
-        .is_some_and(|source| contains_certificate_error(source, depth + 1))
+    .source()
+    .is_some_and(|source| contains_certificate_error(source, depth + 1))
 }
 
 pub(crate) fn is_certificate_error(error: &reqwest::Error) -> bool {
@@ -184,22 +184,9 @@ pub(crate) fn configure_pinned_client_builder(
 ) -> Result<ClientBuilder, String> {
     match certificate_hex.map(str::trim).filter(|value| !value.is_empty()) {
         Some(certificate_hex) => Ok(builder
-            .tls_backend_preconfigured(pinned_tls_config(certificate_hex)?)
-            .redirect(pinned_redirects())
-            .no_proxy()),
-        None => Ok(builder),
-    }
-}
-
-pub(crate) fn configure_pinned_blocking_client_builder(
-    builder: reqwest::blocking::ClientBuilder,
-    certificate_hex: Option<&str>,
-) -> Result<reqwest::blocking::ClientBuilder, String> {
-    match certificate_hex.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(certificate_hex) => Ok(builder
-            .tls_backend_preconfigured(pinned_tls_config(certificate_hex)?)
-            .redirect(pinned_redirects())
-            .no_proxy()),
+                                    .tls_backend_preconfigured(pinned_tls_config(certificate_hex)?)
+                                    .redirect(pinned_redirects())
+                                    .no_proxy()),
         None => Ok(builder),
     }
 }
@@ -209,8 +196,8 @@ fn is_local_ip(ip: IpAddr) -> bool {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         IpAddr::V6(ip) => {
             ip.is_loopback()
-                || ip.is_unicast_link_local()
-                || (ip.segments()[0] & 0xfe00) == 0xfc00
+            || ip.is_unicast_link_local()
+            || (ip.segments()[0] & 0xfe00) == 0xfc00
         }
     }
 }
@@ -360,11 +347,11 @@ mod tests {
         let config = rustls::ServerConfig::builder_with_provider(
             Arc::new(rustls::crypto::ring::default_provider()),
         )
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![CertificateDer::from(certificate)], key)
-        .unwrap();
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(certificate)], key)
+            .unwrap();
         TlsAcceptor::from(Arc::new(config))
     }
 

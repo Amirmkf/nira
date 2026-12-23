@@ -166,17 +166,25 @@ impl CastMediaLeaseRegistry {
             .map(|(token, _)| token.clone())
             .collect::<Vec<_>>();
         revoked_tokens
-            .into_iter()
-            .filter_map(|token| self.leases.remove(&token))
-            .collect()
+        .into_iter()
+        .filter_map(|token| self.leases.remove(&token))
+        .collect()
+    }
+
+    pub(super) fn active_primary_source(&self, session_id: &str) -> Option<&str> {
+        let now = Instant::now();
+        self.leases
+        .values()
+        .find(|lease| lease.session_id == session_id && !lease.is_expired(now))
+        .map(|lease| lease.source_id.as_str())
     }
 
     pub(crate) fn resource_source(&self, token: &str, origin: &str) -> Option<String> {
         self.leases
-            .get(token)
-            .filter(|lease| !lease.is_expired(Instant::now()))
-            .and_then(|lease| lease.resource_source(origin))
-            .map(str::to_string)
+        .get(token)
+        .filter(|lease| !lease.is_expired(Instant::now()))
+        .and_then(|lease| lease.resource_source(origin))
+        .map(str::to_string)
     }
 
     pub(crate) fn register_resource(
@@ -203,9 +211,9 @@ impl CastMediaLeaseRegistry {
             .map(|(token, _)| token.clone())
             .collect::<Vec<_>>();
         expired_tokens
-            .into_iter()
-            .filter_map(|token| self.leases.remove(&token))
-            .collect()
+        .into_iter()
+        .filter_map(|token| self.leases.remove(&token))
+        .collect()
     }
 }
 
@@ -236,11 +244,11 @@ mod tests {
         assert!(!media_path.contains("source-token-1"));
         assert!(leases.authorize("01234567-89ab-cdef-0123-456789abcdef", receiver_ip()).is_some());
         assert!(leases
-            .authorize(
-                "01234567-89ab-cdef-0123-456789abcdef",
-                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)),
-            )
-            .is_none());
+                .authorize(
+                    "01234567-89ab-cdef-0123-456789abcdef",
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)),
+                )
+                .is_none());
         assert!(leases.authorize("01234567-89ab-cdef-0123-456789abcdef", receiver_ip()).is_some());
     }
 

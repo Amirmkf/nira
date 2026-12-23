@@ -44,6 +44,7 @@ pub struct AppState {
     pub(crate) playback_service: core::playback_service::PlaybackService,
     pub(crate) casting_service: casting::CastingService,
     pub(crate) playback_load_coordinator: core::playback_loading::PlaybackLoadCoordinator,
+    pub(crate) direct_smb_sources: playback_source::direct_smb::DirectSmbSources,
     pub(crate) track_selection: core::track_selection::TrackSelectionRuntime,
     pub(crate) navigation_service: core::navigation::NavigationService,
     pub(crate) playlist_service: core::playlist_service::PlaylistService,
@@ -255,15 +256,15 @@ fn with_now_playing_mut<R>(
 }
 
 fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
-    let rewritten_args = rewrite_mpv_command_urls(args);
+    let rewritten_args = rewrite_mpv_command_urls(args)?;
     let command_args: Vec<&str> = rewritten_args
         .as_ref()
         .map(|args| args.iter().map(String::as_str).collect())
         .unwrap_or_else(|| args.to_vec());
     let download_speed_activation = if loadfile_replaces_current(&command_args) {
         command_args
-            .get(1)
-            .map(|url| crate::media_gateway::begin_download_speed_activation(url))
+        .get(1)
+        .map(|url| crate::media_gateway::begin_download_speed_activation(url))
     } else {
         None
     };
@@ -293,7 +294,7 @@ fn mpv_command_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
 fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
     let download_speed_activation = if loadfile_replaces_current(args) {
         args.get(1)
-            .map(|url| crate::media_gateway::begin_download_speed_activation(url))
+        .map(|url| crate::media_gateway::begin_download_speed_activation(url))
     } else {
         None
     };
@@ -322,9 +323,9 @@ fn mpv_command_direct_checked(mpv: &MpvHandle, args: &[&str]) -> AppResult<()> {
 
 fn loadfile_replaces_current(args: &[&str]) -> bool {
     args.first().copied() == Some("loadfile")
-        && args
-            .get(2)
-            .is_none_or(|mode| mode.eq_ignore_ascii_case("replace"))
+    && args
+    .get(2)
+    .is_none_or(|mode| mode.eq_ignore_ascii_case("replace"))
 }
 
 #[cfg(test)]
@@ -347,15 +348,15 @@ mod mpv_command_tests {
 
 fn redact_mpv_command_args(args: &[&str]) -> Vec<String> {
     args.iter()
-        .enumerate()
-        .map(|(index, arg)| {
-            if index == 1 && args.first().copied() == Some("loadfile") {
-                redact_url(arg)
-            } else {
-                (*arg).to_string()
-            }
-        })
-        .collect()
+    .enumerate()
+    .map(|(index, arg)| {
+        if index == 1 && args.first().copied() == Some("loadfile") {
+            redact_url(arg)
+        } else {
+            (*arg).to_string()
+        }
+    })
+    .collect()
 }
 
 fn redact_url(raw: &str) -> String {
@@ -371,13 +372,13 @@ fn redact_url(raw: &str) -> String {
     url.to_string()
 }
 
-fn rewrite_mpv_command_urls(args: &[&str]) -> Option<Vec<String>> {
+fn rewrite_mpv_command_urls(args: &[&str]) -> AppResult<Option<Vec<String>>> {
     if args.len() < 2 || args.first().copied() != Some("loadfile") {
-        return None;
+        return Ok(None);
     }
 
     if crate::media_gateway::is_loopback_media_url(args[1]) {
-        return Some(args.iter().map(|arg| (*arg).to_string()).collect());
+        return Ok(Some(args.iter().map(|arg| (*arg).to_string()).collect()));
     }
 
     // Remote protocol credentials, headers, cookies, and connection state belong in media_gateway
@@ -385,10 +386,16 @@ fn rewrite_mpv_command_urls(args: &[&str]) -> Option<Vec<String>> {
     // command logs, options, or protocol-specific URL handling.
     let rewritten_url = crate::media_gateway::create_loopback_http_media_url(args[1])
         .or_else(|| crate::media_gateway::create_loopback_https_media_url(args[1]))
-        .or_else(|| crate::media_gateway::create_loopback_smb_media_url(args[1]))?;
+        .or_else(|| crate::media_gateway::create_loopback_smb_media_url(args[1]));
+    let Some(rewritten_url) = rewritten_url else {
+        if url::Url::parse(args[1]).is_ok_and(|url| url.scheme() == "https") {
+            return Err("Could not prepare the HTTPS source for playback.".to_string());
+        }
+        return Ok(None);
+    };
     let mut rewritten: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
     rewritten[1] = rewritten_url;
-    Some(rewritten)
+    Ok(Some(rewritten))
 }
 
 fn mpv_set_option_string_checked(mpv: &MpvHandle, name: &str, value: &str) -> AppResult<()> {
@@ -428,37 +435,37 @@ fn normalize_open_media_path(path: &Path) -> Option<String> {
 
 fn collect_open_media_paths_from_args() -> Vec<String> {
     std::env::args_os()
-        .skip(1)
-        .filter_map(|arg| {
-            if let Some(raw) = arg.to_str() {
-                // macOS launches GUI apps with a process serial number arg.
-                if raw.starts_with("-psn_") {
-                    return None;
-                }
+    .skip(1)
+    .filter_map(|arg| {
+        if let Some(raw) = arg.to_str() {
+            // macOS launches GUI apps with a process serial number arg.
+            if raw.starts_with("-psn_") {
+                return None;
             }
-            let path = PathBuf::from(arg);
-            normalize_open_media_path(&path)
-        })
-        .collect()
+        }
+        let path = PathBuf::from(arg);
+        normalize_open_media_path(&path)
+    })
+    .collect()
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn collect_open_media_paths_from_urls(urls: Vec<url::Url>) -> Vec<String> {
     urls.into_iter()
-        .filter_map(|url| {
-            if let Ok(path) = url.to_file_path() {
-                return normalize_open_media_path(&path);
-            }
-            if url.scheme() != "file" {
-                return None;
-            }
-            let decoded = percent_encoding::percent_decode_str(url.path())
-                .decode_utf8()
-                .ok()?;
-            let candidate = PathBuf::from(decoded.as_ref());
-            normalize_open_media_path(&candidate)
-        })
-        .collect()
+    .filter_map(|url| {
+        if let Ok(path) = url.to_file_path() {
+            return normalize_open_media_path(&path);
+        }
+        if url.scheme() != "file" {
+            return None;
+        }
+        let decoded = percent_encoding::percent_decode_str(url.path())
+            .decode_utf8()
+            .ok()?;
+        let candidate = PathBuf::from(decoded.as_ref());
+        normalize_open_media_path(&candidate)
+    })
+    .collect()
 }
 
 fn queue_open_media_paths(app: &tauri::AppHandle, paths: Vec<String>, emit_event: bool) {
@@ -499,10 +506,10 @@ fn handle_run_event(app_handle: &tauri::AppHandle, event: tauri::RunEvent) {
             cleanup_casting_on_exit(app_handle);
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
-        tauri::RunEvent::Opened { urls } => {
-            let paths = collect_open_media_paths_from_urls(urls);
-            queue_open_media_paths(app_handle, paths, true);
-        }
+            tauri::RunEvent::Opened { urls } => {
+                let paths = collect_open_media_paths_from_urls(urls);
+                queue_open_media_paths(app_handle, paths, true);
+            }
         _ => {}
     }
 }
@@ -519,7 +526,7 @@ fn cleanup_casting_on_exit(app_handle: &tauri::AppHandle) {
             std::time::Duration::from_millis(500),
             state.casting_service.disconnect(),
         )
-        .await;
+            .await;
     });
 }
 
@@ -531,13 +538,13 @@ fn show_main_window(app_handle: &tauri::AppHandle) {
         if let Some(window) = app_handle_for_show.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = window.show();
             #[cfg(target_os = "windows")]
-            if let Err(error) = crate::platform::windows::paint_native_window_background(
-                &window,
-                None,
-                window.theme().unwrap_or(tauri::Theme::Dark),
-            ) {
-                log::warn!("Failed to paint native main window background: {error}");
-            }
+                if let Err(error) = crate::platform::windows::paint_native_window_background(
+                    &window,
+                    None,
+                    window.theme().unwrap_or(tauri::Theme::Dark),
+                ) {
+                    log::warn!("Failed to paint native main window background: {error}");
+                }
         }
     });
 }
@@ -568,14 +575,14 @@ pub fn run() {
         .setup(|app| {
             store::media_db::initialize_db(app.handle())?;
             #[cfg(desktop)]
-            app.handle()
+                app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
 
             let startup_paths = collect_open_media_paths_from_args();
             queue_open_media_paths(&app.handle(), startup_paths, false);
             app_bootstrap::setup(app)?;
             #[cfg(desktop)]
-            install_frontend_ready_window_show(app);
+                install_frontend_ready_window_show(app);
             Ok(())
         })
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -583,9 +590,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init());
 
     #[cfg(desktop)]
-    {
-        builder = builder.plugin(tauri_plugin_process::init());
-    }
+        {
+            builder = builder.plugin(tauri_plugin_process::init());
+        }
 
     let app = builder
         .invoke_handler(tauri::generate_handler![
@@ -634,6 +641,7 @@ pub fn run() {
             commands::network::save_network_connection,
             commands::network::delete_network_connection,
             commands::network::discover_network_connections,
+            commands::network::check_network_connections,
             commands::network::browse_network_connection,
             commands::media_library::list_media_locations,
             commands::media_library::add_media_location,

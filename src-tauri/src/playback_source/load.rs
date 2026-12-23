@@ -1,5 +1,6 @@
 use super::resolve::ResolvedPlaybackSourceResult;
 use crate::core::playback_loading::LoadCommandMode;
+use crate::media_gateway::HttpSourceOptions;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -96,12 +97,12 @@ pub(crate) fn source_failure_hint(source: &str) -> Option<String> {
     let scheme = scheme.to_ascii_lowercase();
     let malformed = match scheme.as_str() {
         "http" | "https" | "rtsp" | "rtsps" | "rtmp" | "rtmps"
-        | "ftp" | "ftps" | "sftp" | "smb" => {
-            let authority = payload.strip_prefix("//")
-                .and_then(|value| value.split(['/', '?', '#']).next());
-            authority.is_none_or(|value| value.is_empty() || value.contains('\\'))
+            | "ftp" | "ftps" | "sftp" | "smb" => {
+                let authority = payload.strip_prefix("//")
+                    .and_then(|value| value.split(['/', '?', '#']).next());
+                authority.is_none_or(|value| value.is_empty() || value.contains('\\'))
                 || url::Url::parse(source).map_or(true, |value| value.host_str().is_none())
-        }
+            }
         "file" => url::Url::parse(source).is_err(),
         // Device URLs and mpv-specific syntaxes are diagnosed by mpv itself.
         _ => false,
@@ -117,17 +118,72 @@ fn network_title(file_path: &str) -> Option<String> {
     title
 }
 
+fn network_iso_source(source: &str) -> Option<(&'static str, String)> {
+    let url = url::Url::parse(source).ok()?;
+    let protocol = match url.scheme() {
+        "http" | "https" => "webdav",
+        "smb" => "smb",
+        _ => return None,
+    };
+    let name = percent_encoding::percent_decode_str(url.path_segments()?.next_back()?)
+        .decode_utf8().ok()?.into_owned();
+    Path::new(&name).extension()?.eq_ignore_ascii_case("iso").then_some((protocol, name))
+}
+
+async fn prepare_network_iso(loopback_url: Option<String>) -> Result<String, String> {
+    let loopback_url = loopback_url
+        .ok_or_else(|| "Could not open the network ISO through the Nira media gateway.".to_owned())?;
+    prepare_loopback_iso(loopback_url).await
+}
+
+async fn prepare_loopback_iso(loopback_url: String) -> Result<String, String> {
+    match crate::media_gateway::probe_network_disc_image(&loopback_url).await? {
+        Some(disc) => Ok(format!("{disc}://longest/{loopback_url}")),
+        None => Ok(loopback_url),
+    }
+}
+
+async fn prepare_smb_source(
+    open_url: &str,
+    title: Option<String>,
+    resolution_error: Option<String>,
+) -> Result<PreparedPlaybackSource, String> {
+    let loopback_url = crate::media_gateway::create_loopback_smb_media_url(open_url)
+        .ok_or_else(|| "Could not open the SMB source through the Nira media gateway.".to_string())?;
+    let (playback_url, title) = match network_iso_source(open_url) {
+        Some((_, name)) => (prepare_loopback_iso(loopback_url).await?, title.or(Some(name))),
+        None => (loopback_url, title),
+    };
+
+    Ok(PreparedPlaybackSource {
+        playback_url,
+        mpv_load_options: Vec::new(),
+        command_mode: LoadCommandMode::Direct,
+        title,
+        is_live_playback: false,
+        resolution_error,
+    })
+}
+
 async fn prepare_direct_source(
     app: &tauri::AppHandle,
     url: String,
     resolution_error: Option<String>,
-) -> PreparedPlaybackSource {
+) -> Result<PreparedPlaybackSource, String> {
+    if let Some((protocol, name)) = network_iso_source(&url) {
+        let stream_url = crate::mpv::rewrite_network_stream_url(protocol, &url);
+        let playback_url = prepare_network_iso(stream_url).await?;
+        let mut prepared = prepare_direct_source_result(playback_url, Ok(None));
+        prepared.command_mode = LoadCommandMode::Direct;
+        prepared.title = Some(name);
+        return Ok(prepared);
+    }
     let resolution = match resolution_error {
         // A playlist extractor already tried this source; do not repeat that failed request.
         Some(error) => Err(error),
         None => crate::mpv::try_resolve_with_ytdlp(app, &url).await,
     };
-    prepare_direct_source_result(url, resolution)
+    Ok(prepare_direct_source_result(url, resolution))
 }
 
 fn prepare_direct_source_result(
@@ -152,9 +208,9 @@ fn prepare_direct_source_result(
         command_mode: LoadCommandMode::Normal,
         title,
         is_live_playback: resolved_media
-            .as_ref()
-            .map(|resolved| resolved.is_live_playback)
-            .unwrap_or(false),
+        .as_ref()
+        .map(|resolved| resolved.is_live_playback)
+        .unwrap_or(false),
         resolution_error,
     }
 }
@@ -173,30 +229,37 @@ async fn prepare_network_source(
         let base_url = url::Url::parse(&crate::network::protocols::normalize_http_base_url(
             &connection.base_url,
         ))
-        .map_err(|error| format!("Invalid WebDAV URL: {error}"))?;
+            .map_err(|error| format!("Invalid WebDAV URL: {error}"))?;
         connection = crate::network::tls::ensure_connection_certificate(
             app,
             &connection,
             &base_url,
         )
-        .await?;
+            .await?;
     }
-    let mut playback_url = crate::network::service::resolve_network_playback_url(
+    let playback_url = crate::network::service::resolve_network_playback_url(
         &connection,
         Some(protocol),
         file_path,
     )?;
-    playback_url = crate::mpv::prepare_network_stream_url(
-        protocol,
-        &playback_url,
-        &connection.username,
-        &connection.password,
-        connection.tls_certificate_der.as_deref(),
-    )?;
-    if let Some(rewritten) = crate::mpv::rewrite_network_stream_url(protocol, &playback_url) {
-        playback_url = rewritten;
-    }
     let title = network_title(file_path);
+    if protocol == "smb" {
+        let open_url = crate::network::protocols::smb::playback_open_url(&connection, &playback_url)?;
+        return prepare_smb_source(&open_url, title, None).await;
+    }
+
+    let username = connection.username.trim();
+    let options = HttpSourceOptions {
+        basic_auth: (!username.is_empty()).then(|| (username.to_owned(), connection.password)),
+        tls_certificate: connection.tls_certificate_der,
+        ..HttpSourceOptions::default()
+    };
+    let stream_url = crate::mpv::rewrite_webdav_stream_url(&playback_url, options);
+    let playback_url = if network_iso_source(&playback_url).is_some() {
+        prepare_network_iso(stream_url).await?
+    } else {
+        stream_url.ok_or_else(|| "Could not open the WebDAV source through the Nira media gateway.".to_owned())?
+    };
     Ok(PreparedPlaybackSource {
         playback_url,
         mpv_load_options: Vec::new(),
@@ -217,22 +280,24 @@ pub(crate) async fn prepare(
             let disc_url = match local_iso_path(&file_path) {
                 Some(path) => {
                     tauri::async_runtime::spawn_blocking(move || disc_image_playback_url(&path))
-                        .await
-                        .ok()
-                        .flatten()
+                    .await
+                    .ok()
+                    .flatten()
                 }
                 None => None,
             };
-            Ok(prepare_direct_source(app, disc_url.unwrap_or(file_path), resolution_error).await)
+            prepare_direct_source(app, disc_url.unwrap_or(file_path), resolution_error).await
         }
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
             file_path,
             ..
         } => prepare_network_source(app, "webdav", &connection_id, &file_path).await,
-        ResolvedPlaybackSourceResult::Dlna { resource_url, .. }
-        | ResolvedPlaybackSourceResult::DirectSmb { resource_url, .. } => {
-            Ok(prepare_direct_source(app, resource_url, resolution_error).await)
+        ResolvedPlaybackSourceResult::Dlna { resource_url, .. } => {
+            prepare_direct_source(app, resource_url, resolution_error).await
+        }
+        ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } => {
+            prepare_smb_source(&open_url, None, resolution_error).await
         }
         ResolvedPlaybackSourceResult::Smb {
             connection_id,
@@ -246,7 +311,7 @@ pub(crate) async fn prepare(
 mod tests {
     use super::{
         check_local_file_presence, disc_image_playback_url, local_file_path, local_iso_path,
-        network_title, prepare_direct_source_result, source_failure_hint,
+        network_iso_source, network_title, prepare_direct_source_result, source_failure_hint,
     };
     use std::path::PathBuf;
 
@@ -356,6 +421,20 @@ mod tests {
         assert!(disc_image_playback_url(&path).is_none());
         std::fs::write(&path, b"not a video disc image").unwrap();
         assert!(disc_image_playback_url(&path).is_none());
+    }
+
+    #[test]
+    fn routes_remote_iso_file_extensions_to_the_network_probe() {
+        assert_eq!(network_iso_source("smb://server/share/Film%20%231.ISO"), Some(("smb", "Film #1.ISO".into())));
+        assert_eq!(network_iso_source("https://dav.example/discs/DVD%2Eiso?key=x"), Some(("webdav", "DVD.iso".into())));
+        for source in [
+            "https://dav.example/discs/index?file=DVD.iso",
+            "https://dav.example/discs/DVD.iso/",
+            "file:///DVD.iso",
+            "dvd://longest/DVD.iso",
+        ] {
+            assert_eq!(network_iso_source(source), None, "{source}");
+        }
     }
 
     #[test]

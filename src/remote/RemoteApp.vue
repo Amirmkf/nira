@@ -50,7 +50,7 @@ const connectionState = computed(() => connectionLabels[remoteConnectionState.va
                 :class="{ 'remote-view-tabs__button--active': activeView === 'playback' }"
                 :aria-pressed="activeView === 'playback'"
                 @click="activeView = 'playback'"
-            >
+                >
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7L8 5Zm-4 0h2v14H4V5Z" /></svg>
                 <span>Playback</span>
             </button>
@@ -59,7 +59,7 @@ const connectionState = computed(() => connectionLabels[remoteConnectionState.va
                 :class="{ 'remote-view-tabs__button--active': activeView === 'network' }"
                 :aria-pressed="activeView === 'network'"
                 @click="activeView = 'network'"
-            >
+                >
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2Z" /></svg>
                 <span>Network</span>
             </button>
@@ -68,13 +68,13 @@ const connectionState = computed(() => connectionLabels[remoteConnectionState.va
                 :class="{ 'remote-view-tabs__button--active': activeView === 'playlists' }"
                 :aria-pressed="activeView === 'playlists'"
                 @click="activeView = 'playlists'"
-            >
+                >
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v2H4V6Zm0 5h16v2H4v-2Zm0 5h10v2H4v-2Z" /></svg>
                 <span>Playlists</span>
             </button>
         </nav>
         <RemotePlaybackPanel v-show="activeView === 'playback'" />
         <RemotePlaylistPanel :active="activeView === 'playlists'" v-show="activeView === 'playlists'" />
-        <RemoteNetworkPanel v-show="activeView === 'network'" />
+        <RemoteNetworkPanel :active="activeView === 'network'" v-show="activeView === 'network'" />
     </main>
 </template>

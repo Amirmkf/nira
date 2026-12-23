@@ -104,6 +104,10 @@ const refreshWindowMaximizedState = async () => {
     }
 };
 
+watch(showDesktopCompactControls, (visible) => {
+    if (visible) void refreshWindowMaximizedState();
+});
+
 const onWindowMinimize = async () => {
     const currentWindow = getTauriCurrentWindow();
     if (!currentWindow) return;
@@ -171,7 +175,7 @@ onUnmounted(() => {
 
 const subtitleTracks = computed(() =>
     props.subTracks.filter((track) => Number(track.id) !== 0),
-);
+                               );
 const isPlaybackTitleHidden = computed(
     () => props.playbackTitleMode === "Hidden" && props.isFileLoaded,
 );
@@ -218,7 +222,7 @@ const displayUrlInputValue = computed(() => {
 
 const displayInfoFilePath = computed(() =>
     props.info ? getPlaybackDisplayPathWithHomePrefix(props.info.path) : "",
-);
+                                    );
 const displayInfoMediaTitle = computed(() => {
     const title = props.mediaTitle?.trim();
     if (title) return title;
@@ -438,13 +442,13 @@ const onUrlContextMenuSelect = (id: string) => {
 
 const selectedVideoTrack = computed(() =>
     props.videoTracks.find((track) => track.selected),
-);
+                                   );
 const selectedAudioTrack = computed(() =>
     props.audioTracks.find((track) => track.selected),
-);
+                                   );
 const selectedSubTrack = computed(() =>
     subtitleTracks.value.find((track) => track.selected),
-);
+                                 );
 const hasVideoSection = computed(() => props.videoTracks.length > 0);
 const hasAudioSection = computed(() => props.audioTracks.length > 0);
 const hasSubtitleSection = computed(() => subtitleTracks.value.length > 0);
@@ -571,8 +575,8 @@ const videoDetailLine = computed(() => {
     const fps = formatFps(track?.fps ?? track?.demux_fps, props.info?.video.fps);
     const trackBitrate =
         typeof track?.demux_bitrate === "number" && track.demux_bitrate > 0
-            ? formatBitrate(track.demux_bitrate)
-            : undefined;
+        ? formatBitrate(track.demux_bitrate)
+        : undefined;
     const bitrate = formatBitrate(props.videoBitrate, trackBitrate);
     const color = props.info?.video.color || "Unknown color";
     const aspect = props.info?.video.aspect ? `AR ${props.info.video.aspect}` : null;
@@ -621,7 +625,7 @@ const subtitleTrackTag = computed(() => {
 
 const subtitleTrackName = computed(() =>
     getTrackDisplayName(selectedSubTrack.value, { allowLangFallback: true }),
-);
+                                  );
 
 const configuredSelectedShaderPaths = ref<string[]>([]);
 const configuredActiveShaderPaths = ref<string[]>([]);
@@ -655,8 +659,8 @@ const setRenderingStateFromStored = (rendering?: StoredRenderingState) => {
         rendering?.renderingMode === "animeAuto" ||
         rendering?.animeModeEnabled === true ||
         rendering?.animeAutoShaderEnabled === true
-            ? "animeMode"
-            : "normal";
+        ? "animeMode"
+        : "normal";
     renderingMode.value = resolvedMode;
 
     const sharedSelected = rendering?.selectedShaderFiles ?? [];
@@ -772,7 +776,7 @@ const isLikelyAnimeMedia = (input: string) => {
     if (!normalized) return false;
     return ANIME_DETECT_KEYWORDS.some((keyword) =>
         normalized.includes(keyword.toLowerCase()),
-    );
+                                     );
 };
 
 const hasLiveActionSignal = () => {
@@ -887,7 +891,7 @@ watch(
                 props.compactModeEnabled && !props.isFileLoaded,
             'top-bar--fullscreen': props.isFullscreen,
         }"
-    >
+        >
         <form class="top-bar__row" @submit.prevent="emit('load-file')">
             <div class="top-bar__content">
                 <button
@@ -900,7 +904,7 @@ watch(
                     :aria-disabled="!props.isFileLoaded"
                     :aria-pressed="props.isInfoOpen"
                     @click="emit('toggle-info')"
-                >
+                    >
                     <svg
                         class="icon-outline"
                         xmlns="http://www.w3.org/2000/svg"
@@ -908,10 +912,10 @@ watch(
                         viewBox="0 -960 960 960"
                         width="24px"
                         fill="currentColor"
-                    >
+                        >
                         <path
                             d="M440-280h80v-240h-80v240Zm68.5-331.5Q520-623 520-640t-11.5-28.5Q497-680 480-680t-28.5 11.5Q440-657 440-640t11.5 28.5Q463-600 480-600t28.5-11.5ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q134 0 227-93t93-227q0-134-93-227t-227-93q-134 0-227 93t-93 227q0 134 93 227t227 93Zm0-320Z"
-                        />
+                            />
                     </svg>
                 </button>
                 <button
@@ -921,15 +925,15 @@ watch(
                     title="Playlist"
                     :aria-pressed="props.isPlaylistOpen"
                     @click="emit('toggle-playlist')"
-                >
+                    >
                     <svg
                         xmlns="http://www.w3.org/2000/svg"
                         viewBox="0 0 24 24"
                         fill="currentColor"
-                    >
+                        >
                         <path
                             d="M4 6h12v2H4V6zm0 5h12v2H4v-2zm0 5h8v2H4v-2zm14-6h2v6.17l1.59-1.58L23 16l-4 4-4-4 1.41-1.41L18 16.17V10z"
-                        />
+                            />
                     </svg>
                 </button>
                 <button
@@ -941,19 +945,19 @@ watch(
                     type="button"
                     draggable="false"
                     :title="
-                        props.isFavorited
-                            ? 'Remove from Favorites'
-                            : 'Add to Favorites'
+                    props.isFavorited
+                    ? 'Remove from Favorites'
+                    : 'Add to Favorites'
                     "
                     :aria-label="
-                        props.isFavorited
-                            ? 'Remove from Favorites'
-                            : 'Add to Favorites'
+                    props.isFavorited
+                    ? 'Remove from Favorites'
+                    : 'Add to Favorites'
                     "
                     :aria-pressed="props.isFavorited"
                     @pointerdown.stop
                     @click.stop="emit('toggle-favorite')"
-                >
+                    >
                     <svg
                         viewBox="0 0 24 24"
                         :fill="props.isFavorited ? 'currentColor' : 'none'"
@@ -961,10 +965,10 @@ watch(
                         stroke-width="1.8"
                         stroke-linecap="round"
                         stroke-linejoin="round"
-                    >
+                        >
                         <path
                             d="M12 17.3l-5.6 3 1.1-6.2L3 9.7l6.2-.9L12 3.2l2.8 5.6 6.2.9-4.5 4.4 1.1 6.2z"
-                        />
+                            />
                     </svg>
                 </button>
                 <input
@@ -977,6 +981,9 @@ watch(
                     }"
                     :value="displayUrlInputValue"
                     :readonly="isUrlInputLocked"
+                    autocapitalize="none"
+                    autocorrect="off"
+                    spellcheck="false"
                     placeholder="Enter a video URL or select files..."
                     @mousedown.capture="onUrlInputMouseDown"
                     @touchstart="onUrlInputTouchStart"
@@ -984,12 +991,12 @@ watch(
                     @focus="onUrlInputFocus"
                     @blur="onUrlInputBlur"
                     @input="
-                        emit(
-                            'update:url',
-                            ($event.target as HTMLInputElement).value,
-                        )
+                    emit(
+                        'update:url',
+                        ($event.target as HTMLInputElement).value,
+                    )
                     "
-                />
+                    />
                 <ContextMenu
                     :open="isUrlContextMenuOpen"
                     :x="urlContextMenuPosition.x"
@@ -997,12 +1004,12 @@ watch(
                     :items="urlContextMenuItems"
                     @select="onUrlContextMenuSelect"
                     @close="closeUrlContextMenu"
-                />
+                    />
 
                 <CastDevicePopover
                     :is-file-loaded="props.isFileLoaded"
                     @update:open="emit('cast-popover-toggle', $event)"
-                />
+                    />
 
                 <button
                     v-if="props.isUrlModified"
@@ -1011,7 +1018,7 @@ watch(
                     title="Play"
                     :disabled="props.isLoading"
                     :aria-disabled="props.isLoading"
-                >
+                    >
                     <svg
                         class="icon-outline icon-outline-play"
                         xmlns="http://www.w3.org/2000/svg"
@@ -1021,7 +1028,7 @@ watch(
                         stroke-width="2"
                         stroke-linecap="round"
                         stroke-linejoin="round"
-                    >
+                        >
                         <path d="M8 5v14l11-7z" />
                     </svg>
                 </button>
@@ -1032,7 +1039,7 @@ watch(
                     type="button"
                     @click="emit('open-file-picker')"
                     title="Open File"
-                >
+                    >
                     <svg
                         class="icon-outline"
                         xmlns="http://www.w3.org/2000/svg"
@@ -1042,10 +1049,10 @@ watch(
                         stroke-width="2"
                         stroke-linecap="round"
                         stroke-linejoin="round"
-                    >
+                        >
                         <path
                             d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
-                        ></path>
+                            ></path>
                     </svg>
                 </button>
 
@@ -1053,14 +1060,14 @@ watch(
                     v-if="showDesktopCompactControls"
                     class="top-bar__window-controls"
                     data-window-no-drag
-                >
+                    >
                     <button
                         class="top-bar__window-control top-bar__window-control--minimize"
                         type="button"
                         title="Minimize"
                         aria-label="Minimize window"
                         @click.stop="onWindowMinimize"
-                    >
+                        >
                         <svg viewBox="0 0 10 10" aria-hidden="true">
                             <line
                                 x1="1.6"
@@ -1070,7 +1077,7 @@ watch(
                                 stroke="currentColor"
                                 stroke-width="1.2"
                                 stroke-linecap="round"
-                            />
+                                />
                         </svg>
                     </button>
                     <button
@@ -1078,17 +1085,17 @@ watch(
                         type="button"
                         :title="isWindowMaximized ? 'Restore' : 'Maximize'"
                         :aria-label="
-                            isWindowMaximized
-                                ? 'Restore window'
-                                : 'Maximize window'
+                        isWindowMaximized
+                        ? 'Restore window'
+                        : 'Maximize window'
                         "
                         @click.stop="onWindowToggleMaximize"
-                    >
+                        >
                         <svg
                             v-if="!isWindowMaximized"
                             viewBox="0 0 10 10"
                             aria-hidden="true"
-                        >
+                            >
                             <rect
                                 x="1.6"
                                 y="1.6"
@@ -1099,7 +1106,7 @@ watch(
                                 stroke="currentColor"
                                 stroke-width="1.1"
                                 stroke-linejoin="round"
-                            />
+                                />
                         </svg>
                         <svg v-else viewBox="0 0 10 10" aria-hidden="true">
                             <rect
@@ -1112,7 +1119,7 @@ watch(
                                 stroke="currentColor"
                                 stroke-width="1"
                                 stroke-linejoin="round"
-                            />
+                                />
                             <rect
                                 x="1.6"
                                 y="3"
@@ -1123,7 +1130,7 @@ watch(
                                 stroke="currentColor"
                                 stroke-width="1"
                                 stroke-linejoin="round"
-                            />
+                                />
                         </svg>
                     </button>
                     <button
@@ -1132,7 +1139,7 @@ watch(
                         title="Close"
                         aria-label="Close window"
                         @click.stop="onWindowClose"
-                    >
+                        >
                         <svg viewBox="0 0 10 10" aria-hidden="true">
                             <line
                                 x1="2.1"
@@ -1142,7 +1149,7 @@ watch(
                                 stroke="currentColor"
                                 stroke-width="1.2"
                                 stroke-linecap="round"
-                            />
+                                />
                             <line
                                 x1="7.9"
                                 y1="2.1"
@@ -1151,7 +1158,7 @@ watch(
                                 stroke="currentColor"
                                 stroke-width="1.2"
                                 stroke-linecap="round"
-                            />
+                                />
                         </svg>
                     </button>
                 </div>
@@ -1159,7 +1166,7 @@ watch(
             <div
                 v-if="props.isInfoOpen && props.info"
                 class="top-bar__info-panel ui-surface"
-            >
+                >
                 <div class="info-panel__title">Playback Info (I)</div>
                 <div class="info-panel__meta">{{ props.info.title }}</div>
 
@@ -1172,7 +1179,7 @@ watch(
                         :class="{
                             'info-panel__value--shader-disabled': !isPlaybackShaderEnabled,
                         }"
-                    >
+                        >
                         <span>{{ shaderLine }}</span>
                         <label class="info-panel__shader-toggle">
                             <input
@@ -1180,11 +1187,11 @@ watch(
                                 type="checkbox"
                                 :checked="isPlaybackShaderEnabled"
                                 :disabled="
-                                    !canTogglePlaybackShader ||
-                                    isPlaybackShaderToggleBusy
+                                !canTogglePlaybackShader ||
+                                isPlaybackShaderToggleBusy
                                 "
                                 @change="onPlaybackShaderToggle"
-                            />
+                                />
                             <span class="info-panel__shader-toggle-track">
                                 <span class="info-panel__shader-toggle-thumb"></span>
                             </span>
@@ -1361,8 +1368,8 @@ watch(
 }
 
 :root[data-sidebar-theme="floating"]
-    .nira-container:not(.video-mode)
-    .top-bar--compact-macos:not(.top-bar--fullscreen) {
+.nira-container:not(.video-mode)
+.top-bar--compact-macos:not(.top-bar--fullscreen) {
     --top-bar-row-padding-left: 72px;
     --top-bar-info-panel-left: 72px;
 }

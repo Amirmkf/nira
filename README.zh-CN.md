@@ -7,20 +7,20 @@
 **一款现代、跨平台的媒体播放器，适用于电影、剧集以及介于两者之间的一切内容。**
 
 <p>
-  🎬 HDR 与杜比视界 &nbsp;·&nbsp; 🎨 工作室主题与着色器 &nbsp;·&nbsp; 🌐 WebDAV / DLNA / SMB &nbsp;·&nbsp; 📱 网页遥控器
+    🎬 HDR 与杜比视界 &nbsp;·&nbsp; 🎨 工作室主题与着色器 &nbsp;·&nbsp; 🌐 WebDAV / DLNA / SMB &nbsp;·&nbsp; 📱 网页遥控器
 </p>
 
 <p>
-  <a href="https://github.com/Amirmkf/nira/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="下载最新版本" /></a>
-  <a href="https://github.com/Amirmkf/nira/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="报告 Bug" /></a>
+    <a href="https://github.com/Amirmkf/nira/releases"><img src="https://img.shields.io/badge/⬇%20Download%20Latest%20Release-6366f1?style=for-the-badge" alt="下载最新版本" /></a>
+    <a href="https://github.com/Amirmkf/nira/issues"><img src="https://img.shields.io/badge/🐞%20Report%20a%20Bug-ef4444?style=for-the-badge" alt="报告 Bug" /></a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/github/v/release/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="最新版本" />
-  <img src="https://img.shields.io/github/stars/Amirmkf/nira?style=flat-square&color=f59e0b" alt="Stars" />
-  <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square" alt="平台" />
-  <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Vue%203%20%2B%20mpv-orange?style=flat-square" alt="基于 Tauri、Vue 和 mpv 构建" />
-  <img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="许可证" />
+    <img src="https://img.shields.io/github/v/release/Amirmkf/nira?style=flat-square&label=Latest%20Release&color=6366f1" alt="最新版本" />
+    <img src="https://img.shields.io/github/stars/Amirmkf/nira?style=flat-square&color=f59e0b" alt="Stars" />
+    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0ea5e9?style=flat-square" alt="平台" />
+    <img src="https://img.shields.io/badge/Built%20with-Tauri%20v2%20%2B%20Vue%203%20%2B%20mpv-orange?style=flat-square" alt="基于 Tauri、Vue 和 mpv 构建" />
+    <img src="https://img.shields.io/badge/License-GPL--3.0-green?style=flat-square" alt="许可证" />
 </p>
 
 <p><strong>简体中文</strong> · <a href="README.md">English</a> · <a href="README.ir-FA.md">فارسی</a></p>
@@ -28,13 +28,13 @@
 </div>
 
 <p align="center">
-  <img src="docs/assets/screenshots/home-dock-dark.png" alt="Nira 应用预览" width="90%" />
+    <img src="docs/assets/screenshots/home-dock-dark.png" alt="Nira 应用预览" width="90%" />
 </p>
 
 > **Nira** 是一款基于 **mpv**、**Tauri v2** 和 **Vue 3** 构建的现代跨平台媒体播放器。它将精致的桌面工作室界面与硬件加速的 HDR/杜比视界渲染、按需本地与网络媒体库、基于浏览器的多设备远程控制以及实时投屏相结合。
 
 <details>
-  <summary><strong>📑 目录</strong></summary>
+    <summary><strong>📑 目录</strong></summary>
 
 - [功能一览](#功能一览)
 - [功能特性](#功能特性)
@@ -121,28 +121,28 @@
 ## 截图
 
 <p align="center">
-  <strong>Home floating sidebar</strong><br>
-  <img src="docs/assets/screenshots/home-floating-dark.png" alt="Web Remote Controller" width="90%" />
+    <strong>Home floating sidebar</strong><br>
+    <img src="docs/assets/screenshots/home-floating-dark.png" alt="Web Remote Controller" width="90%" />
 </p>
 
 <p align="center">
-  <strong>Home light mode</strong><br>
-  <img src="docs/assets/screenshots/home-dock-light.png" alt="Web Remote Controller" width="90%" />
+    <strong>Home light mode</strong><br>
+    <img src="docs/assets/screenshots/home-dock-light.png" alt="Web Remote Controller" width="90%" />
 </p>
 
 <p align="center">
-  <strong>Video playback</strong><br>
-  <img src="docs/assets/screenshots/video-playback.png" alt="Web Remote Controller" width="90%" />
+    <strong>Video playback</strong><br>
+    <img src="docs/assets/screenshots/video-playback.png" alt="Web Remote Controller" width="90%" />
 </p>
 
 <p align="center">
-  <strong>网页遥控器</strong><br>
-  <img src="docs/assets/screenshots/remote-controller.webp" alt="网页遥控器" width="90%" />
+    <strong>网页遥控器</strong><br>
+    <img src="docs/assets/screenshots/remote-controller.webp" alt="网页遥控器" width="90%" />
 </p>
 
 <p align="center">
-  <strong>共享后端架构</strong><br>
-  <img src="docs/assets/diagrams/shared-backend.webp" alt="共享后端架构" width="90%" />
+    <strong>共享后端架构</strong><br>
+    <img src="docs/assets/diagrams/shared-backend.webp" alt="共享后端架构" width="90%" />
 </p>
 
 ---
@@ -248,7 +248,7 @@ Homebrew cask 和 winget 包仅为上游 Nira 发布，因此本 Fork 仅提供 
 ## 开发
 
 <details>
-  <summary><strong>🚀 开发环境、先决条件与构建步骤</strong></summary>
+    <summary><strong>🚀 开发环境、先决条件与构建步骤</strong></summary>
 
 ### 1. 先决条件
 
@@ -398,7 +398,7 @@ pnpm bundle:win:cross
 ## 常见问题与故障排查
 
 <details>
-  <summary><strong>macOS 提示 "Nira 已损坏，无法打开"</strong></summary>
+    <summary><strong>macOS 提示 "Nira 已损坏，无法打开"</strong></summary>
 
 预构建的 macOS 版本尚未使用 Apple Developer ID 证书签名，因此 Gatekeeper 可能会阻止首次启动。
 
@@ -414,7 +414,7 @@ pnpm bundle:win:cross
 </details>
 
 <details>
-  <summary><strong>Linux 构建依赖与系统 <code>libmpv</code> 与捆绑库</strong></summary>
+    <summary><strong>Linux 构建依赖与系统 <code>libmpv</code> 与捆绑库</strong></summary>
 
 安装所需的 Ubuntu/Debian 开发包：
 
@@ -469,9 +469,9 @@ sudo apt install -y \
 **如果您喜欢 Nira，欢迎在 GitHub 上给它一颗 ⭐！**
 
 <p>
-  <a href="https://github.com/Amirmkf/nira/releases">⬇️ 下载</a> ·
-  <a href="https://github.com/Amirmkf/nira/issues">🐞 报告 Bug</a> ·
-  <a href="https://github.com/Amirmkf/nira">⭐ 在 GitHub 上加星</a>
+    <a href="https://github.com/Amirmkf/nira/releases">⬇️ 下载</a> ·
+    <a href="https://github.com/Amirmkf/nira/issues">🐞 报告 Bug</a> ·
+    <a href="https://github.com/Amirmkf/nira">⭐ 在 GitHub 上加星</a>
 </p>
 
 </div>

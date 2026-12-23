@@ -1,4 +1,5 @@
 use super::state::PlaybackSnapshot;
+use crate::casting::CastProtocolCommand;
 use crate::protocol::{
     CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CommandResultDto, CoreErrorDto,
     PlaybackCommandDto,
@@ -27,9 +28,9 @@ impl PlaybackOutputTarget {
         if matches!(
             snapshot.phase,
             CastPhaseDto::Playing
-                | CastPhaseDto::Paused
-                | CastPhaseDto::Buffering
-                | CastPhaseDto::Stopped
+            | CastPhaseDto::Paused
+            | CastPhaseDto::Buffering
+            | CastPhaseDto::Stopped
         ) {
             return Self::Cast {
                 session_id: session_id.clone(),
@@ -90,8 +91,8 @@ impl PlaybackService {
         matches!(
             command,
             PlaybackCommandDto::Previous
-                | PlaybackCommandDto::Next
-                | PlaybackCommandDto::PlaySource { .. }
+            | PlaybackCommandDto::Next
+            | PlaybackCommandDto::PlaySource { .. }
         )
     }
 
@@ -210,8 +211,8 @@ impl PlaybackService {
             })
             .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?;
         response_receiver
-            .recv()
-            .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?
+        .recv()
+        .map_err(|error| CoreErrorDto::ExecutionFailed { message: error.to_string() })?
     }
 
     pub(crate) async fn execute(
@@ -221,7 +222,7 @@ impl PlaybackService {
         envelope: CommandEnvelopeDto,
     ) -> Result<CommandResultDto, CoreErrorDto> {
         self.commands_in_flight.run(&envelope.client_id, &envelope.command_id,
-            self.execute_once(app, state, envelope.clone())).await
+                                    self.execute_once(app, state, envelope.clone())).await
     }
 
     async fn execute_once(
@@ -251,6 +252,15 @@ impl PlaybackService {
         } else {
             None
         };
+        // Publish receiver controls before waiting behind a possible automatic cast load.
+        let _cast_control_request = match Self::current_output_target(state) {
+            PlaybackOutputTarget::Cast { session_id }
+                if is_cast_playback_control_request(
+                    &envelope,
+                    state.playback_state.current().playback_session_id.as_deref(),
+                ) => state.casting_service.begin_playback_control_request(&session_id),
+            _ => None,
+        };
         let _admission_lock = state.playback_command_lock.lock().await;
         if let Some(result) = self.cached_result(&envelope.client_id, &envelope.command_id) {
             return result;
@@ -270,10 +280,10 @@ impl PlaybackService {
                 &envelope.command,
                 envelope.playback_session_id.as_deref(),
                 state
-                    .playback_state
-                    .current()
-                    .playback_session_id
-                    .as_deref(),
+                .playback_state
+                .current()
+                .playback_session_id
+                .as_deref(),
             )?;
             let result = self.execute_cast_command(state, &envelope);
             let result = result.await;
@@ -285,10 +295,10 @@ impl PlaybackService {
             &envelope.command,
             envelope.playback_session_id.as_deref(),
             state
-                .playback_state
-                .current()
-                .playback_session_id
-                .as_deref(),
+            .playback_state
+            .current()
+            .playback_session_id
+            .as_deref(),
         )?;
         validate_track_selection(&envelope.command, &state.playback_state.current())?;
 
@@ -321,40 +331,40 @@ impl PlaybackService {
             }
         }
         let result = applied.and_then(|()| {
-                if matches!(&command, PlaybackCommandDto::Stop) {
-                    if let Some(generation) = stop_generation {
-                        state.playback_load_coordinator.execute_if_current(generation, || {
-                            let snapshot = state.playback_state.update(|snapshot| {
-                                snapshot.is_playing = false;
-                                snapshot.is_buffering = false;
-                                snapshot.download_speed_bps = 0.0;
-                            });
-                            crate::commands::playback::emit_playback_snapshot(app, &snapshot);
+            if matches!(&command, PlaybackCommandDto::Stop) {
+                if let Some(generation) = stop_generation {
+                    state.playback_load_coordinator.execute_if_current(generation, || {
+                        let snapshot = state.playback_state.update(|snapshot| {
+                            snapshot.is_playing = false;
+                            snapshot.is_buffering = false;
+                            snapshot.download_speed_bps = 0.0;
                         });
-                    }
-                    return Ok(CommandResultDto {
-                        command_id: envelope.command_id.clone(),
-                        applied_snapshot_revision: state.playback_state.current().revision,
+                        crate::commands::playback::emit_playback_snapshot(app, &snapshot);
                     });
                 }
-                let observed_snapshot = state.playback_state.current();
-                if command_is_already_reflected(&command, &observed_snapshot) {
-                    return Ok(CommandResultDto {
-                        command_id: envelope.command_id.clone(),
-                        applied_snapshot_revision: observed_snapshot.revision,
-                    });
-                }
-                let snapshot = state
-                    .playback_state
-                    .wait_for_revision_after(observed_snapshot.revision, SNAPSHOT_UPDATE_TIMEOUT)
-                    .ok_or_else(|| CoreErrorDto::ExecutionFailed {
-                        message: "timed out waiting for mpv playback state update".into(),
-                    })?;
-                Ok(CommandResultDto {
+                return Ok(CommandResultDto {
                     command_id: envelope.command_id.clone(),
-                    applied_snapshot_revision: snapshot.revision,
-                })
-            });
+                    applied_snapshot_revision: state.playback_state.current().revision,
+                });
+            }
+            let observed_snapshot = state.playback_state.current();
+            if command_is_already_reflected(&command, &observed_snapshot) {
+                return Ok(CommandResultDto {
+                    command_id: envelope.command_id.clone(),
+                    applied_snapshot_revision: observed_snapshot.revision,
+                });
+            }
+            let snapshot = state
+                .playback_state
+                .wait_for_revision_after(observed_snapshot.revision, SNAPSHOT_UPDATE_TIMEOUT)
+                .ok_or_else(|| CoreErrorDto::ExecutionFailed {
+                    message: "timed out waiting for mpv playback state update".into(),
+                })?;
+            Ok(CommandResultDto {
+                command_id: envelope.command_id.clone(),
+                applied_snapshot_revision: snapshot.revision,
+            })
+        });
         self.cache_result(&envelope.client_id, &envelope.command_id, result.clone());
         result
     }
@@ -364,56 +374,22 @@ impl PlaybackService {
         state: &AppState,
         envelope: &CommandEnvelopeDto,
     ) -> Result<CommandResultDto, CoreErrorDto> {
-        use crate::casting::CastProtocolCommand;
-
         if matches!(&envelope.command, PlaybackCommandDto::Stop) {
             return self.stop_cast_output(state, &envelope.command_id).await;
         }
-        let command = match &envelope.command {
-            PlaybackCommandDto::SetPaused { paused } => {
-                if *paused {
-                    CastProtocolCommand::Pause
-                } else {
-                    CastProtocolCommand::Play
-                }
-            }
-            PlaybackCommandDto::SeekAbsolute { position } => {
-                if !position.is_finite() || *position < 0.0 {
-                    return Err(CoreErrorDto::InvalidCommand {
-                        message: "seek position must be a non-negative finite number".into(),
-                    });
-                }
-                CastProtocolCommand::SeekAbsolute { position: *position }
-            }
-            PlaybackCommandDto::SeekRelative { seconds } => {
-                if !seconds.is_finite() || !(-600.0..=600.0).contains(seconds) {
-                    return Err(CoreErrorDto::InvalidCommand {
-                        message: "relative seek must be finite and within 600 seconds".into(),
-                    });
-                }
-                CastProtocolCommand::SeekRelative { seconds: *seconds }
-            }
-            PlaybackCommandDto::SetVolume { volume } => {
-                if !volume.is_finite() {
-                    return Err(CoreErrorDto::InvalidCommand {
-                        message: "volume must be finite".into(),
-                    });
-                }
-                CastProtocolCommand::SetVolume { volume: *volume }
-            }
-            PlaybackCommandDto::SetMuted { .. }
-            | PlaybackCommandDto::SetSpeed { .. }
-            | PlaybackCommandDto::SelectAudioTrack { .. }
-            | PlaybackCommandDto::SelectSubtitleTrack { .. }
-            | PlaybackCommandDto::DisableSubtitles => {
+        let command = if let Some(command) = cast_playback_control(&envelope.command)? {
+            command
+        } else if let PlaybackCommandDto::SetVolume { volume } = &envelope.command {
+            if !volume.is_finite() {
                 return Err(CoreErrorDto::InvalidCommand {
-                    message: "this control is not supported by the active cast output".into(),
+                    message: "volume must be finite".into(),
                 });
             }
-            PlaybackCommandDto::Stop
-            | PlaybackCommandDto::Previous
-            | PlaybackCommandDto::Next
-            | PlaybackCommandDto::PlaySource { .. } => unreachable!(),
+            CastProtocolCommand::SetVolume { volume: *volume }
+        } else {
+            return Err(CoreErrorDto::InvalidCommand {
+                message: "this control is not supported by the active cast output".into(),
+            });
         };
         state
             .casting_service
@@ -434,8 +410,6 @@ impl PlaybackService {
         state: &AppState,
         command_id: &str,
     ) -> Result<CommandResultDto, CoreErrorDto> {
-        use crate::casting::CastProtocolCommand;
-
         let last_position = state.playback_state.current().position;
         let _ = state.casting_service.refresh_status().await;
         let (cast, position) = state.casting_service.current_snapshot_with_position();
@@ -454,11 +428,11 @@ impl PlaybackService {
 
     fn cached_result(&self, client_id: &str, command_id: &str) -> Option<Result<CommandResultDto, CoreErrorDto>> {
         self.recent_results
-            .lock()
-            .ok()?
-            .iter()
-            .find(|entry| entry.client_id == client_id && entry.command_id == command_id)
-            .map(|entry| entry.result.clone())
+        .lock()
+        .ok()?
+        .iter()
+        .find(|entry| entry.client_id == client_id && entry.command_id == command_id)
+        .map(|entry| entry.result.clone())
     }
 
     fn cache_result(
@@ -481,14 +455,51 @@ impl PlaybackService {
     }
 }
 
+fn cast_playback_control(command: &PlaybackCommandDto) -> Result<Option<CastProtocolCommand>, CoreErrorDto> {
+    let command = match command {
+        PlaybackCommandDto::SetPaused { paused: true } => CastProtocolCommand::Pause,
+        PlaybackCommandDto::SetPaused { paused: false } => CastProtocolCommand::Play,
+        PlaybackCommandDto::SeekAbsolute { position } => {
+            if !position.is_finite() || *position < 0.0 {
+                return Err(CoreErrorDto::InvalidCommand {
+                    message: "seek position must be a non-negative finite number".into(),
+                });
+            }
+            CastProtocolCommand::SeekAbsolute { position: *position }
+        }
+        PlaybackCommandDto::SeekRelative { seconds } => {
+            if !seconds.is_finite() || !(-600.0..=600.0).contains(seconds) {
+                return Err(CoreErrorDto::InvalidCommand {
+                    message: "relative seek must be finite and within 600 seconds".into(),
+                });
+            }
+            CastProtocolCommand::SeekRelative { seconds: *seconds }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(command))
+}
+
+fn is_cast_playback_control_request(
+    envelope: &CommandEnvelopeDto,
+    current_playback_session_id: Option<&str>,
+) -> bool {
+    matches!(cast_playback_control(&envelope.command), Ok(Some(_)))
+    && validate_playback_session(
+        &envelope.command,
+        envelope.playback_session_id.as_deref(),
+        current_playback_session_id,
+    ).is_ok()
+}
+
 fn command_requires_playback_session(command: &PlaybackCommandDto) -> bool {
     matches!(
         command,
         PlaybackCommandDto::SeekAbsolute { .. }
-            | PlaybackCommandDto::SeekRelative { .. }
-            | PlaybackCommandDto::SelectAudioTrack { .. }
-            | PlaybackCommandDto::SelectSubtitleTrack { .. }
-            | PlaybackCommandDto::DisableSubtitles
+        | PlaybackCommandDto::SeekRelative { .. }
+        | PlaybackCommandDto::SelectAudioTrack { .. }
+        | PlaybackCommandDto::SelectSubtitleTrack { .. }
+        | PlaybackCommandDto::DisableSubtitles
     )
 }
 
@@ -566,10 +577,10 @@ fn command_is_already_reflected(command: &PlaybackCommandDto, snapshot: &crate::
             .iter()
             .any(|track| track.track_type == "sub" && track.selected),
         PlaybackCommandDto::SeekRelative { .. }
-        | PlaybackCommandDto::Stop
-        | PlaybackCommandDto::Previous
-        | PlaybackCommandDto::Next
-        | PlaybackCommandDto::PlaySource { .. } => false,
+            | PlaybackCommandDto::Stop
+            | PlaybackCommandDto::Previous
+            | PlaybackCommandDto::Next
+            | PlaybackCommandDto::PlaySource { .. } => false,
     }
 }
 
@@ -643,12 +654,13 @@ fn execute_command(
 #[cfg(test)]
 mod playback_session_tests {
     use super::{
-        validate_playback_session, validate_track_selection, PlaybackOutputTarget, PlaybackService,
-        PlaybackSnapshot,
+        cast_playback_control, is_cast_playback_control_request, validate_playback_session,
+        validate_track_selection, PlaybackOutputTarget, PlaybackService, PlaybackSnapshot,
     };
+    use crate::casting::CastProtocolCommand;
     use crate::protocol::{
-        CastPhaseDto, CastSnapshotDto, CoreErrorDto, MediaTrackDto, PlaybackCommandDto,
-        PlaybackSnapshotDto,
+        CastPhaseDto, CastSnapshotDto, CommandEnvelopeDto, CoreErrorDto, MediaTrackDto,
+        PlaybackCommandDto, PlaybackSnapshotDto,
     };
 
     #[test]
@@ -768,6 +780,55 @@ mod playback_session_tests {
     }
 
     #[test]
+    fn valid_cast_controls_announce_intent_and_route_to_the_receiver() {
+        for (command, requested_session, current_session, expected) in [
+            (PlaybackCommandDto::SetPaused { paused: true }, None, Some("current"), CastProtocolCommand::Pause),
+            (PlaybackCommandDto::SetPaused { paused: false }, Some("previous"), Some("current"), CastProtocolCommand::Play),
+            (
+                PlaybackCommandDto::SeekAbsolute { position: 42.0 },
+                Some("current"),
+                Some("current"),
+                CastProtocolCommand::SeekAbsolute { position: 42.0 },
+            ),
+            (
+                PlaybackCommandDto::SeekRelative { seconds: -15.0 },
+                None,
+                None,
+                CastProtocolCommand::SeekRelative { seconds: -15.0 },
+            ),
+        ] {
+            let envelope = CommandEnvelopeDto {
+                command_id: "command".to_string(),
+                client_id: "client".to_string(),
+                playback_session_id: requested_session.map(str::to_string),
+                command,
+            };
+            assert!(is_cast_playback_control_request(&envelope, current_session));
+            assert_eq!(cast_playback_control(&envelope.command).unwrap(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn invalid_or_stale_cast_seeks_do_not_announce_intent() {
+        for (command, requested_session, current_session) in [
+            (PlaybackCommandDto::SeekAbsolute { position: 42.0 }, Some("previous"), Some("current")),
+            (PlaybackCommandDto::SeekAbsolute { position: 42.0 }, None, Some("current")),
+            (PlaybackCommandDto::SeekAbsolute { position: -1.0 }, Some("current"), Some("current")),
+            (PlaybackCommandDto::SeekAbsolute { position: f64::NAN }, Some("current"), Some("current")),
+            (PlaybackCommandDto::SeekRelative { seconds: 601.0 }, Some("current"), Some("current")),
+            (PlaybackCommandDto::SetVolume { volume: 50.0 }, Some("current"), Some("current")),
+        ] {
+            let envelope = CommandEnvelopeDto {
+                command_id: "command".to_string(),
+                client_id: "client".to_string(),
+                playback_session_id: requested_session.map(str::to_string),
+                command,
+            };
+            assert!(!is_cast_playback_control_request(&envelope, current_session));
+        }
+    }
+
+    #[test]
     fn does_not_require_session_for_last_write_wins_controls() {
         let result = validate_playback_session(
             &PlaybackCommandDto::SetVolume { volume: 80.0 },
@@ -852,12 +913,12 @@ mod playback_session_tests {
             &PlaybackCommandDto::SelectAudioTrack { track_id: 1 },
             &snapshot,
         )
-        .is_ok());
+                .is_ok());
         assert!(validate_track_selection(
             &PlaybackCommandDto::SelectSubtitleTrack { track_id: 1 },
             &snapshot,
         )
-        .is_ok());
+                .is_ok());
     }
 
     #[test]
@@ -875,7 +936,7 @@ mod playback_session_tests {
             &PlaybackCommandDto::SelectSubtitleTrack { track_id: 4 },
             &snapshot,
         )
-        .is_ok());
+                .is_ok());
     }
 
     #[test]

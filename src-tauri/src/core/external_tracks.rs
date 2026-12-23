@@ -25,25 +25,30 @@ pub(super) fn is_temporary_source(source: &str) -> bool {
     if crate::media_gateway::is_loopback_media_url(source) { return true; }
     let Ok(url) = url::Url::parse(source) else { return false };
     matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-        && url.path().strip_prefix("/stream/").is_some_and(|token| uuid::Uuid::parse_str(token).is_ok())
+    && url.path().strip_prefix("/stream/").is_some_and(|token| uuid::Uuid::parse_str(token).is_ok())
 }
 
 async fn resolve_source(app: &tauri::AppHandle, source: &str) -> Result<String, String> {
-    match parse_playback_source(source) {
+    let (protocol, url) = match parse_playback_source(source) {
         PlaybackSource::Webdav { .. } | PlaybackSource::Smb { .. } | PlaybackSource::DirectSmbUrl => {
             let resolved = crate::playback_source::resolve::resolve(app, source).await?;
-            Ok(crate::playback_source::load::prepare(app, resolved, None).await?.playback_url)
+            return Ok(crate::playback_source::load::prepare(app, resolved, None).await?.playback_url);
         }
-        PlaybackSource::Dlna { resource_url, .. } => {
-            Ok(crate::mpv::rewrite_network_stream_url("dlna", &resource_url).unwrap_or(resource_url))
-        }
+        PlaybackSource::Dlna { resource_url, .. } => ("dlna", resource_url),
         PlaybackSource::Local { path } => {
             if is_temporary_source(&path) {
                 return Err("temporary media gateway URLs are not external track sources".into());
             }
-            Ok(crate::mpv::rewrite_network_stream_url("", &path).unwrap_or(path))
+            ("", path)
         }
+    };
+    if let Some(rewritten) = crate::mpv::rewrite_network_stream_url(protocol, &url) {
+        return Ok(rewritten);
     }
+    if url::Url::parse(&url).is_ok_and(|url| url.scheme() == "https") {
+        return Err("Could not prepare the HTTPS external track for playback.".into());
+    }
+    Ok(url)
 }
 
 #[cfg(test)]

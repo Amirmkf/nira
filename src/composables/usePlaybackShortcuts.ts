@@ -44,6 +44,7 @@ const parseSeekStepSeconds = (groups?: StoredSettingGroup[]): number => {
 export const usePlaybackShortcuts = (
     player: PlaybackShortcutApi,
     onToggleFullscreen: () => Promise<void>,
+    onExitFullscreen: () => Promise<void>,
     onToggleInfo: () => void,
     onSeekByArrow?: (deltaSeconds: number) => void,
     onVolumeByArrow?: (volume: number) => void,
@@ -97,7 +98,7 @@ export const usePlaybackShortcuts = (
                 return;
             }
             event.preventDefault();
-            await onToggleFullscreen();
+            await onExitFullscreen();
             return;
         }
 
@@ -150,8 +151,8 @@ export const usePlaybackShortcuts = (
         event.preventDefault();
         const delta =
             event.code === "ArrowLeft"
-                ? -seekStepSeconds.value
-                : seekStepSeconds.value;
+            ? -seekStepSeconds.value
+            : seekStepSeconds.value;
         onSeekByArrow?.(delta);
         await player.seekRelative(delta);
     };

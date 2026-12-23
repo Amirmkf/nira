@@ -51,12 +51,12 @@ fn title_from_file_name(file_name: &str) -> String {
         return "Media".to_string();
     }
     Path::new(trimmed)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(str::trim)
-        .filter(|stem| !stem.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| trimmed.to_string())
+    .file_stem()
+    .and_then(|stem| stem.to_str())
+    .map(str::trim)
+    .filter(|stem| !stem.is_empty())
+    .map(ToString::to_string)
+    .unwrap_or_else(|| trimmed.to_string())
 }
 
 fn file_name_from_any_path(raw: &str) -> String {
@@ -77,18 +77,18 @@ fn file_name_from_any_path(raw: &str) -> String {
 fn extension_from_any_path(raw: &str) -> String {
     let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
     Path::new(without_query)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.trim().to_ascii_lowercase())
-        .unwrap_or_default()
+    .extension()
+    .and_then(|ext| ext.to_str())
+    .map(|ext| ext.trim().to_ascii_lowercase())
+    .unwrap_or_default()
 }
 
 fn modified_millis_from_metadata(metadata: &std::fs::Metadata) -> Option<i64> {
     metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+    .modified()
+    .ok()
+    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+    .and_then(|duration| i64::try_from(duration.as_millis()).ok())
 }
 
 fn parse_network_timestamp(value: Option<&str>) -> Option<i64> {
@@ -257,25 +257,25 @@ fn parse_pls_entries(content: &str, base_dir: Option<&Path>, base_url: Option<&u
     }
 
     files
-        .into_iter()
-        .filter_map(|(index, raw_path)| {
-            let resolved = if url::Url::parse(&raw_path).is_ok() || Path::new(&raw_path).is_absolute() {
-                raw_path
-            } else if let Some(dir) = base_dir {
-                dir.join(&raw_path).to_string_lossy().into_owned()
-            } else if let Some(remote) = base_url {
-                remote.join(&raw_path).map(|u| u.to_string()).unwrap_or(raw_path)
-            } else {
-                raw_path
-            };
-            let title = titles.get(&index).cloned();
-            if resolved.trim().is_empty() {
-                None
-            } else {
-                Some((resolved, title))
-            }
-        })
-        .collect()
+    .into_iter()
+    .filter_map(|(index, raw_path)| {
+        let resolved = if url::Url::parse(&raw_path).is_ok() || Path::new(&raw_path).is_absolute() {
+            raw_path
+        } else if let Some(dir) = base_dir {
+            dir.join(&raw_path).to_string_lossy().into_owned()
+        } else if let Some(remote) = base_url {
+            remote.join(&raw_path).map(|u| u.to_string()).unwrap_or(raw_path)
+        } else {
+            raw_path
+        };
+        let title = titles.get(&index).cloned();
+        if resolved.trim().is_empty() {
+            None
+        } else {
+            Some((resolved, title))
+        }
+    })
+    .collect()
 }
 
 fn scan_custom_path_blocking(
@@ -347,8 +347,8 @@ fn scan_custom_path_blocking(
                 app,
                 reqwest::blocking::Client::builder().timeout(Duration::from_secs(20)),
             )?
-            .build()
-            .map_err(|e| e.to_string())?;
+                .build()
+                .map_err(|e| e.to_string())?;
             let response = client.get(parsed_url.clone()).send().map_err(|e| e.to_string())?;
             if !response.status().is_success() {
                 return Err(format!("Playlist request failed: {}", response.status()));
@@ -356,26 +356,26 @@ fn scan_custom_path_blocking(
             let content = response.text().map_err(|e| e.to_string())?;
             let parsed_entries = parse_pls_entries(&content, None, Some(&parsed_url));
             return Ok(parsed_entries
-                .into_iter()
-                .map(|(entry_path, title)| {
-                    let file_name = file_name_from_any_path(&entry_path);
-                    let ext = extension_from_any_path(&entry_path);
-                    let media_kind = playable_media_kind(&ext).unwrap_or("stream").to_string();
-                    ScannedMediaItem {
-                        playback_key: entry_path.clone(),
-                        display_path: entry_path,
-                        title: title
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| title_from_file_name(&file_name)),
-                        file_name,
-                        relative_folder: String::new(),
-                        extension: ext,
-                        media_kind,
-                        size_bytes: None,
-                        modified_at: None,
-                    }
-                })
-                .collect());
+                      .into_iter()
+                      .map(|(entry_path, title)| {
+                          let file_name = file_name_from_any_path(&entry_path);
+                          let ext = extension_from_any_path(&entry_path);
+                          let media_kind = playable_media_kind(&ext).unwrap_or("stream").to_string();
+                          ScannedMediaItem {
+                              playback_key: entry_path.clone(),
+                              display_path: entry_path,
+                              title: title
+                              .filter(|s| !s.trim().is_empty())
+                              .unwrap_or_else(|| title_from_file_name(&file_name)),
+                              file_name,
+                              relative_folder: String::new(),
+                              extension: ext,
+                              media_kind,
+                              size_bytes: None,
+                              modified_at: None,
+                          }
+                      })
+                      .collect());
         }
 
         if matches!(scheme.as_str(), "http" | "https")
@@ -384,29 +384,29 @@ fn scan_custom_path_blocking(
             if let Ok(parsed) = crate::commands::playback::parse_playlist_source_inner(app, raw) {
                 if !parsed.metadata.has_hls_tags && !parsed.entries.is_empty() {
                     return Ok(parsed
-                        .entries
-                        .into_iter()
-                        .take(MAX_ITEMS_PER_LOCATION)
-                        .map(|entry| {
-                            let file_name = file_name_from_any_path(&entry.path);
-                            let ext = extension_from_any_path(&entry.path);
-                            let media_kind = playable_media_kind(&ext).unwrap_or("stream").to_string();
-                            ScannedMediaItem {
-                                playback_key: entry.path.clone(),
-                                display_path: entry.path,
-                                title: entry
-                                    .title
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| title_from_file_name(&file_name)),
-                                file_name,
-                                relative_folder: String::new(),
-                                extension: ext,
-                                media_kind,
-                                size_bytes: None,
-                                modified_at: None,
-                            }
-                        })
-                        .collect());
+                              .entries
+                              .into_iter()
+                              .take(MAX_ITEMS_PER_LOCATION)
+                              .map(|entry| {
+                                  let file_name = file_name_from_any_path(&entry.path);
+                                  let ext = extension_from_any_path(&entry.path);
+                                  let media_kind = playable_media_kind(&ext).unwrap_or("stream").to_string();
+                                  ScannedMediaItem {
+                                      playback_key: entry.path.clone(),
+                                      display_path: entry.path,
+                                      title: entry
+                                      .title
+                                      .filter(|s| !s.trim().is_empty())
+                                      .unwrap_or_else(|| title_from_file_name(&file_name)),
+                                      file_name,
+                                      relative_folder: String::new(),
+                                      extension: ext,
+                                      media_kind,
+                                      size_bytes: None,
+                                      modified_at: None,
+                                  }
+                              })
+                              .collect());
                 }
             }
         }
@@ -445,54 +445,54 @@ fn scan_custom_path_blocking(
         let base_dir = path.parent();
         let parsed_entries = parse_pls_entries(&content, base_dir, None);
         return Ok(parsed_entries
-            .into_iter()
-            .take(MAX_ITEMS_PER_LOCATION)
-            .map(|(entry_path, title)| {
-                let file_name = file_name_from_any_path(&entry_path);
-                let entry_ext = extension_from_any_path(&entry_path);
-                let media_kind = playable_media_kind(&entry_ext).unwrap_or("stream").to_string();
-                ScannedMediaItem {
-                    playback_key: entry_path.clone(),
-                    display_path: entry_path,
-                    title: title
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| title_from_file_name(&file_name)),
-                    file_name,
-                    relative_folder: String::new(),
-                    extension: entry_ext,
-                    media_kind,
-                    size_bytes: None,
-                    modified_at: None,
-                }
-            })
-            .collect());
+                  .into_iter()
+                  .take(MAX_ITEMS_PER_LOCATION)
+                  .map(|(entry_path, title)| {
+                      let file_name = file_name_from_any_path(&entry_path);
+                      let entry_ext = extension_from_any_path(&entry_path);
+                      let media_kind = playable_media_kind(&entry_ext).unwrap_or("stream").to_string();
+                      ScannedMediaItem {
+                          playback_key: entry_path.clone(),
+                          display_path: entry_path,
+                          title: title
+                          .filter(|s| !s.trim().is_empty())
+                          .unwrap_or_else(|| title_from_file_name(&file_name)),
+                          file_name,
+                          relative_folder: String::new(),
+                          extension: entry_ext,
+                          media_kind,
+                          size_bytes: None,
+                          modified_at: None,
+                      }
+                  })
+                  .collect());
     }
     if ext == "m3u" || ext == "m3u8" {
         let parsed = crate::commands::playback::parse_playlist_source_inner(app, raw)?;
         return Ok(parsed
-            .entries
-            .into_iter()
-            .take(MAX_ITEMS_PER_LOCATION)
-            .map(|entry| {
-                let file_name = file_name_from_any_path(&entry.path);
-                let entry_ext = extension_from_any_path(&entry.path);
-                let media_kind = playable_media_kind(&entry_ext).unwrap_or("stream").to_string();
-                ScannedMediaItem {
-                    playback_key: entry.path.clone(),
-                    display_path: entry.path,
-                    title: entry
-                        .title
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| title_from_file_name(&file_name)),
-                    file_name,
-                    relative_folder: String::new(),
-                    extension: entry_ext,
-                    media_kind,
-                    size_bytes: None,
-                    modified_at: None,
-                }
-            })
-            .collect());
+                  .entries
+                  .into_iter()
+                  .take(MAX_ITEMS_PER_LOCATION)
+                  .map(|entry| {
+                      let file_name = file_name_from_any_path(&entry.path);
+                      let entry_ext = extension_from_any_path(&entry.path);
+                      let media_kind = playable_media_kind(&entry_ext).unwrap_or("stream").to_string();
+                      ScannedMediaItem {
+                          playback_key: entry.path.clone(),
+                          display_path: entry.path,
+                          title: entry
+                          .title
+                          .filter(|s| !s.trim().is_empty())
+                          .unwrap_or_else(|| title_from_file_name(&file_name)),
+                          file_name,
+                          relative_folder: String::new(),
+                          extension: entry_ext,
+                          media_kind,
+                          size_bytes: None,
+                          modified_at: None,
+                      }
+                  })
+                  .collect());
     }
 
     let Some(media_kind) = playable_media_kind(&ext) else {
@@ -682,8 +682,8 @@ async fn scan_single_location(
             let app_clone = app.clone();
             let loc_clone = location.clone();
             tokio::task::spawn_blocking(move || scan_custom_path_blocking(&app_clone, &loc_clone))
-                .await
-                .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())?
         }
         "network_share" => scan_network_share(app, location).await,
         other => Err(format!("Unsupported media location source type: {other}")),
@@ -921,8 +921,8 @@ fn is_safe_thumbnail_http_url(raw: &str, allow_loopback: bool) -> bool {
         }
         Some(url::Host::Ipv4(ip)) => {
             !ip.is_unspecified()
-                && !ip.is_link_local()
-                && (allow_loopback || !ip.is_loopback())
+            && !ip.is_link_local()
+            && (allow_loopback || !ip.is_loopback())
         }
         Some(url::Host::Ipv6(ip)) => {
             let segments = ip.segments();
@@ -931,9 +931,9 @@ fn is_safe_thumbnail_http_url(raw: &str, allow_loopback: bool) -> bool {
                 v4.is_unspecified() || v4.is_link_local() || (!allow_loopback && v4.is_loopback())
             });
             !ip.is_unspecified()
-                && !is_unique_link_local
-                && !mapped_v4_restricted
-                && (allow_loopback || !ip.is_loopback())
+            && !is_unique_link_local
+            && !mapped_v4_restricted
+            && (allow_loopback || !ip.is_loopback())
         }
         None => false,
     }
@@ -949,9 +949,9 @@ async fn resolve_thumbnail_source(
     match playback_resolve::resolve(app, playback_key).await? {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => {
             let Some(local_path) = crate::playback_source::resolve_local_media_path(&file_path)
-            else {
-                return Ok(None);
-            };
+                else {
+                    return Ok(None);
+                };
             if local_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -973,28 +973,30 @@ async fn resolve_thumbnail_source(
             let base_url = url::Url::parse(&crate::network::protocols::normalize_http_base_url(
                 &connection.base_url,
             ))
-            .map_err(|error| format!("Invalid WebDAV URL: {error}"))?;
+                .map_err(|error| format!("Invalid WebDAV URL: {error}"))?;
             connection =
                 crate::network::tls::ensure_connection_certificate(app, &connection, &base_url)
-                    .await?;
+                .await?;
             let playback_url = crate::network::service::resolve_network_playback_url(
                 &connection,
                 Some("webdav"),
                 &file_path,
             )?;
-            let prepared_url = crate::mpv::prepare_network_stream_url(
-                "webdav",
-                &playback_url,
-                &connection.username,
-                &connection.password,
-                connection.tls_certificate_der.as_deref(),
-            )?;
-            if !is_safe_thumbnail_http_url(&prepared_url, false) {
+            if !is_safe_thumbnail_http_url(&playback_url, false) {
                 return Ok(None);
             }
+            let username = connection.username.trim();
+            let options = crate::media_gateway::HttpSourceOptions {
+                basic_auth: (!username.is_empty()).then(|| (username.to_owned(), connection.password)),
+                tls_certificate: connection.tls_certificate_der,
+                ..Default::default()
+            };
+            let Some(loopback_url) = crate::mpv::rewrite_webdav_stream_url(&playback_url, options) else {
+                return Ok(None);
+            };
             let avio = crate::media_gateway::create_ffmpeg_avio_input(
                 app.clone(),
-                &prepared_url,
+                &loopback_url,
                 &[],
                 None,
                 crate::media_gateway::new_download_speed_meter(),
@@ -1015,17 +1017,11 @@ async fn resolve_thumbnail_source(
                 Some("smb"),
                 &file_path,
             )?;
-            let prepared_url = crate::mpv::prepare_network_stream_url(
-                "smb",
-                &playback_url,
-                &connection.username,
-                &connection.password,
-                connection.tls_certificate_der.as_deref(),
-            )?;
-            let Some(loopback_url) = crate::mpv::rewrite_network_stream_url("smb", &prepared_url)
-            else {
-                return Ok(None);
-            };
+            let open_url = crate::network::protocols::smb::playback_open_url(&connection, &playback_url)?;
+            let Some(loopback_url) = crate::media_gateway::create_loopback_smb_media_url(&open_url)
+                else {
+                    return Ok(None);
+                };
             let avio = crate::media_gateway::create_ffmpeg_avio_input(
                 app.clone(),
                 &loopback_url,

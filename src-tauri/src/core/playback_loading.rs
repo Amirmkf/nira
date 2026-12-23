@@ -13,35 +13,35 @@ pub(crate) struct CommandResultFlights {
 
 impl CommandResultFlights {
     pub(crate) async fn run<F>(&self, client_id: &str, command_id: &str, work: F) -> CommandOutcome
-    where F: Future<Output = CommandOutcome> {
-        let key = (client_id.to_string(), command_id.to_string());
-        let (mut receiver, sender) = {
-            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(receiver) = pending.get(&key) {
-                (receiver.clone(), None)
-            } else {
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                pending.insert(key.clone(), receiver.clone());
-                (receiver, Some(sender))
-            }
-        };
-        if let Some(sender) = sender {
-            let owner = CommandFlightOwner { flights: self, key, sender };
-            let result = work.await;
-            let _ = owner.sender.send(Some(result.clone()));
-            return result;
-        }
-        loop {
-            if let Some(result) = receiver.borrow().clone() {
+        where F: Future<Output = CommandOutcome> {
+            let key = (client_id.to_string(), command_id.to_string());
+            let (mut receiver, sender) = {
+                let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(receiver) = pending.get(&key) {
+                    (receiver.clone(), None)
+                } else {
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    pending.insert(key.clone(), receiver.clone());
+                    (receiver, Some(sender))
+                }
+            };
+            if let Some(sender) = sender {
+                let owner = CommandFlightOwner { flights: self, key, sender };
+                let result = work.await;
+                let _ = owner.sender.send(Some(result.clone()));
                 return result;
             }
-            if receiver.changed().await.is_err() {
-                return Err(crate::protocol::CoreErrorDto::ExecutionFailed {
-                    message: "playback command was interrupted".to_string(),
-                });
+            loop {
+                if let Some(result) = receiver.borrow().clone() {
+                    return result;
+                }
+                if receiver.changed().await.is_err() {
+                    return Err(crate::protocol::CoreErrorDto::ExecutionFailed {
+                        message: "playback command was interrupted".to_string(),
+                    });
+                }
             }
         }
-    }
 }
 
 struct CommandFlightOwner<'a> {
@@ -194,25 +194,25 @@ impl PlaybackLoadCoordinator {
     }
 
     pub(crate) async fn run_until_current<F>(&self, generation: u64, work: F) -> Option<F::Output>
-    where F: Future {
-        let mut changed = {
-            let attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if attempt.generation != generation { return None; }
-            self.changed.subscribe()
-        };
-        let canceled = async move {
-            loop {
-                if *changed.borrow_and_update() != generation { return; }
-                if changed.changed().await.is_err() { return; }
+        where F: Future {
+            let mut changed = {
+                let attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if attempt.generation != generation { return None; }
+                self.changed.subscribe()
+            };
+            let canceled = async move {
+                loop {
+                    if *changed.borrow_and_update() != generation { return; }
+                    if changed.changed().await.is_err() { return; }
+                }
+            };
+            match futures_util::future::select(Box::pin(work), Box::pin(canceled)).await {
+                futures_util::future::Either::Left((result, _)) => {
+                    (self.current() == generation).then_some(result)
+                }
+                futures_util::future::Either::Right(_) => None,
             }
-        };
-        match futures_util::future::select(Box::pin(work), Box::pin(canceled)).await {
-            futures_util::future::Either::Left((result, _)) => {
-                (self.current() == generation).then_some(result)
-            }
-            futures_util::future::Either::Right(_) => None,
         }
-    }
 
     pub(crate) fn navigation_target(&self, epoch: u64) -> Option<Option<String>> {
         let attempt = self.attempt.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -244,10 +244,10 @@ impl PlaybackLoadCoordinator {
 
     pub(crate) fn current(&self) -> u64 {
         self
-            .attempt
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
+        .attempt
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .generation
     }
 
     pub(crate) fn record_resolution_error(&self, generation: u64, error: String) -> bool {
@@ -377,6 +377,12 @@ pub(crate) fn load(
     options: PlaybackLoadOptions,
     command_mode: LoadCommandMode,
 ) -> Result<(), String> {
+    if let Some((required_protocol, _)) = crate::media_gateway::network_disc_device(playback_url) {
+        let protocols = mpv.get_property_string("protocol-list").unwrap_or_default();
+        if !protocols.split(',').any(|protocol| protocol == required_protocol) {
+            return Err("The current mpv runtime does not support network disc images. Install the updated Nira mpv runtime.".into());
+        }
+    }
     mpv_set_option_string_checked(mpv, "speed", &options.playback_speed.to_string())?;
     let command_args = build_load_file_command_args(
         playback_url,

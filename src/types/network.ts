@@ -8,6 +8,8 @@ export type NetworkConnection = {
     username: string;
     password: string;
     defaultPath: string;
+    addedOrder?: number | null;
+    smbUseExplicitCredentials?: boolean;
     tlsCertificateDer?: string | null;
 };
 

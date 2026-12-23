@@ -47,7 +47,7 @@ const showPanels = () => !props.isFileLoaded;
                         props.mode === 'settings',
                 },
             ]"
-        >
+            >
             <HomePanel
                 v-if="props.mode === 'home' && showPanels()"
                 :is-file-loaded="props.isFileLoaded"
@@ -60,13 +60,13 @@ const showPanels = () => !props.isFileLoaded;
                 @play-library-item="emit('play-library-item', $event)"
                 @play-folder="emit('play-folder', $event)"
                 @toggle-favorite="emit('toggle-favorite', $event)"
-            />
+                />
 
             <HistoryPanel
                 v-if="
-                    showPanels() &&
-                    props.mode === 'history' &&
-                    !props.hideHistory
+                showPanels() &&
+                props.mode === 'history' &&
+                !props.hideHistory
                 "
                 :history="props.history"
                 :is-loading="!props.historyReady"
@@ -74,15 +74,16 @@ const showPanels = () => !props.isFileLoaded;
                 @clear-history="emit('clear-history')"
                 @remove-history="emit('remove-history', $event)"
                 @toggle-pin-history="emit('toggle-pin-history', $event)"
-            />
+                />
 
             <NetworkPanel
                 v-show="showPanels() && props.mode === 'network'"
                 :history="props.history"
                 :current-url="props.currentUrl"
+                :is-file-loaded="props.isFileLoaded"
                 :is-visible="showPanels() && props.mode === 'network'"
                 @play-network="emit('play-network', $event)"
-            />
+                />
 
             <SettingsPanel v-if="showPanels() && props.mode === 'settings'" />
         </div>

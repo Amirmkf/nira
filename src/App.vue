@@ -91,6 +91,7 @@ const {
     triggerFullscreenTransition,
     resetFullscreenTransition,
     onToggleFullscreen,
+    exitPlaybackFullscreen,
     playerHeaderRef,
     nowPlaying,
     ui,
@@ -132,6 +133,10 @@ const playbackFlow = usePlaybackFlow({
     onPlaybackIntent: async () => {
         await persistCurrentManualWindow();
         clearNavSelectionDuringLoad.value = true;
+    },
+    restoreWindowAfterStop: async (isCurrentStop) => {
+        await exitPlaybackFullscreen(isCurrentStop);
+        if (isCurrentStop()) await restorePersistedManualWindow(isCurrentStop);
     },
     requestPlaylistCreation: playlistCreationPrompt.requestPlaylistCreation,
     onPlaylistCreated: async (playlistId) => {
@@ -185,11 +190,6 @@ const onToggleLibraryItemFavorite = (item: MediaLibraryItem) => {
     });
 };
 
-const onStopPlaybackWithWindowRestore = async () => {
-    await onStopPlayback();
-    await restorePersistedManualWindow();
-};
-
 const playbackNavigation = usePlaybackNavigation({
     coreClient: tauriCoreClient,
 });
@@ -214,9 +214,9 @@ const shouldUseTransparentVideoMode = computed(
 );
 const sideNavActivePanel = computed(() =>
     isLoading.value && clearNavSelectionDuringLoad.value
-        ? null
-        : navActivePanel.value,
-);
+    ? null
+    : navActivePanel.value,
+                                   );
 const {
     isLoadingOverlayVisible,
     loadingDownloadSpeedBps,
@@ -311,7 +311,7 @@ const {
     playlist,
     hideAllMenus,
     schedulePointerRefresh,
-    onStopPlayback: onStopPlaybackWithWindowRestore,
+    onStopPlayback,
     playPath,
     playPreviousTrack: playbackNavigation.playPreviousTrack,
     playNextTrack: playbackNavigation.playNextTrack,
@@ -363,6 +363,7 @@ const { onKeydown, onDoubleClick: onPlaybackAreaDoubleClick } = usePlaybackShort
         setVolume: setVolumeWhenAvailable,
     },
     onToggleFullscreen,
+    player.exitFullscreen,
     toggleInfo,
     showSeekOverlay,
     (volume) => {
@@ -497,13 +498,13 @@ const onChangePlaylistTab = (tab: PlaylistTab) => {
 const contextMedia = usePlaylistContextMedia({
     currentPath: computed(() =>
         player.state.media.isFileLoaded ? player.state.media.url : "",
-    ),
+                         ),
     historyEntries: history.history,
     libraryItems: mediaLibrary.items,
 });
 const isCurrentFavorited = computed(() =>
     playlistState.isFavorited(player.state.media.url),
-);
+                                   );
 const onToggleCurrentFavorite = () => {
     const path = player.state.media.url.trim();
     if (!path) return;
@@ -653,7 +654,7 @@ useAppStartupBindings({
         @touchstart.capture="onAppTouchStartCapture"
         @click="onPlaybackSurfaceClick"
         @contextmenu="playbackContextMenu.onContextMenu"
-    >
+        >
         <SideActionsNav
             v-show="!player.state.media.isFileLoaded || isPointerNearLeft"
             :is-playback-active="isPlaybackActive"
@@ -665,7 +666,7 @@ useAppStartupBindings({
             @open-file-picker="requestOpenFilePicker"
             @toggle-playlist="togglePlaylist"
             @cycle-sidebar-theme="cycleSidebarTheme"
-        />
+            />
 
         <PlayerHeader
             ref="playerHeaderRef"
@@ -701,15 +702,15 @@ useAppStartupBindings({
             @cast-popover-toggle="isCastPopoverOpen = $event"
             @url-input-mousedown="onDragRegionMouseDown"
             @url-input-touchstart="onDragRegionTouchStart"
-        />
+            />
 
         <PlaybackOverlays
             :is-loading="isLoadingOverlayVisible"
             :load-error="loadError"
             :loading-speed-bps="loadingDownloadSpeedBps"
             :show-status-overlay="
-                player.state.media.isFileLoaded &&
-                nowPlaying.showStatusOverlay.value
+            player.state.media.isFileLoaded &&
+            nowPlaying.showStatusOverlay.value
             "
             :status-overlay-mode="nowPlaying.statusOverlayMode.value"
             :seek-overlay-left-text="seekOverlayLeftText"
@@ -722,7 +723,7 @@ useAppStartupBindings({
             :seek-overlay-right-pulse-token="seekOverlayRightPulseToken"
             @retry-load="onRetryFailedLoad"
             @dismiss-load-error="clearLoadError"
-        />
+            />
 
         <MainPanels
             v-show="!player.state.media.isFileLoaded"
@@ -744,7 +745,7 @@ useAppStartupBindings({
             @clear-history="onClearHistory"
             @remove-history="onRemoveHistory"
             @toggle-pin-history="onTogglePinHistory"
-        />
+            />
 
         <PlaylistDrawer
             :open="isPlaylistOpen"
@@ -787,7 +788,7 @@ useAppStartupBindings({
             @move-playlist="onMovePlaylist"
             @width-ratio-change="onPlaylistDrawerWidthRatioChange"
             @scroll-position-change="onPlaylistScrollPositionChange"
-        />
+            />
 
         <ContextMenu
             :open="playbackContextMenu.isOpen.value"
@@ -796,14 +797,14 @@ useAppStartupBindings({
             :items="playbackContextMenu.items.value"
             @select="playbackContextMenu.onSelect"
             @close="playbackContextMenu.close"
-        />
+            />
 
         <RemoteControlQrDialog
             :open="remoteControlQrDialog.isRemoteQrOpen.value"
             :info="remoteControlQrDialog.remoteControlInfo.value"
             :seconds-remaining="remoteControlQrDialog.remoteQrSecondsRemaining.value"
             @close="remoteControlQrDialog.closeRemoteQrDialog"
-        />
+            />
 
         <OnlineSubtitleDialog
             :open="tracks.isOnlineSubtitleDialogOpen.value"
@@ -816,7 +817,7 @@ useAppStartupBindings({
             @close="tracks.closeOnlineSubtitleDialog"
             @provider-change="tracks.setOnlineSubtitleProvider"
             @select="tracks.addSelectedOnlineSubtitleTrack"
-        />
+            />
 
         <PlayerControls
             :is-playing="player.state.playback.isPlaying"
@@ -829,7 +830,7 @@ useAppStartupBindings({
             :format-time="player.formatTime"
             :controls-visible="ui.showControls.value"
             :is-hidden="
-                !player.state.media.isFileLoaded || !ui.showControls.value
+            !player.state.media.isFileLoaded || !ui.showControls.value
             "
             :status-badges="statusBadges"
             :audio-passthrough-active="isPassthroughActive"
@@ -849,10 +850,10 @@ useAppStartupBindings({
             :gamma="adjustments.gamma.value"
             :hue="adjustments.hue.value"
             :global-color-adjustments-enabled="
-                adjustments.globalColorAdjustmentsEnabled.value
+            adjustments.globalColorAdjustmentsEnabled.value
             "
             :global-crop-zoom-enabled="
-                adjustments.globalCropZoomEnabled.value
+            adjustments.globalCropZoomEnabled.value
             "
             :is-loop-one="isLoopOne"
             :video-tracks="tracks.videoTracks.value"
@@ -878,7 +879,7 @@ useAppStartupBindings({
             @seek="onSeek"
             @prev-track="onPrevTrack"
             @toggle-play-pause="player.togglePlayPause"
-            @stop-playback="onStopPlaybackWithWindowRestore"
+            @stop-playback="onStopPlayback"
             @next-track="onNextTrack"
             @toggle-menu="toggleMenu"
             @toggle-loop-one="toggleLoopOne"
@@ -901,13 +902,13 @@ useAppStartupBindings({
             @set-gamma="adjustments.setGamma"
             @set-hue="adjustments.setHue"
             @set-global-color-adjustments-enabled="
-                adjustments.setGlobalColorAdjustmentsEnabled
+            adjustments.setGlobalColorAdjustmentsEnabled
             "
             @set-global-crop-zoom-enabled="
-                adjustments.setGlobalCropZoomEnabled
+            adjustments.setGlobalCropZoomEnabled
             "
             @update-crop-zoom="
-                (payload) => adjustments.setCropZoom(payload.zoom, payload.ratio)
+            (payload) => adjustments.setCropZoom(payload.zoom, payload.ratio)
             "
             @select-audio="tracks.selectAudio"
             @select-sub-track="tracks.selectSubTrack"
@@ -918,19 +919,19 @@ useAppStartupBindings({
             @find-online-sub="player.state.media.url.trim() && tracks.searchOnlineSubtitleTracks(player.state.media.url, player.state.media.title || undefined)"
             @toggle-fullscreen="onToggleFullscreen"
             @update:show-subtitle-advanced-settings="tracks.showSubtitleAdvancedSettings.value = $event"
-        />
+            />
 
         <PlaylistPeekButton
             v-show="!isPlaylistOpen"
             :disabled="
-                tracks.showAudioMenu.value ||
-                tracks.showSubMenu.value ||
-                speed.showSpeedMenu.value ||
-                adjustments.showSettingsMenu.value ||
-                isCastPopoverOpen
+            tracks.showAudioMenu.value ||
+            tracks.showSubMenu.value ||
+            speed.showSpeedMenu.value ||
+            adjustments.showSettingsMenu.value ||
+            isCastPopoverOpen
             "
             @toggle="togglePlaylist"
-        />
+            />
 
         <ConfirmDialog
             :open="isClearConfirmOpen"
@@ -957,30 +958,30 @@ useAppStartupBindings({
                     <template
                         v-for="(block, blockIndex) in updateNotePromptBlocks"
                         :key="blockIndex"
-                    >
+                        >
                         <div
                             v-if="block.type === 'heading'"
                             class="update-note__heading"
                             :class="{
                                 'update-note__heading--section': block.level <= 3,
                             }"
-                        >
+                            >
                             {{ block.text }}
                         </div>
                         <p
                             v-else-if="block.type === 'paragraph'"
                             class="update-note__paragraph"
-                        >
+                            >
                             {{ block.text }}
                         </p>
                         <ol
                             v-else-if="block.ordered"
                             class="update-note__list update-note__list--ordered"
-                        >
+                            >
                             <li
                                 v-for="(item, itemIndex) in block.items"
                                 :key="itemIndex"
-                            >
+                                >
                                 {{ item }}
                             </li>
                         </ol>
@@ -988,7 +989,7 @@ useAppStartupBindings({
                             <li
                                 v-for="(item, itemIndex) in block.items"
                                 :key="itemIndex"
-                            >
+                                >
                                 {{ item }}
                             </li>
                         </ul>
@@ -1006,11 +1007,11 @@ useAppStartupBindings({
             v-model:name-draft="playlistCreationPrompt.nameDraft.value"
             @cancel="playlistCreationPrompt.cancelPlaylistCreation"
             @confirm="playlistCreationPrompt.confirmPlaylistCreation"
-        />
+            />
 
         <WindowResizeRegions
             v-if="isLinuxPlatform && !player.state.window.isFullscreen"
-        />
+            />
     </main>
 </template>
 

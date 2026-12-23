@@ -27,12 +27,21 @@ const detectNativePipPlatform = () =>
     typeof navigator !== "undefined" &&
     /\b(mac|darwin|windows)\b/i.test(navigator.userAgent);
 
+const detectDesktopWindowControlsPlatform = () => {
+    const userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent;
+    return (
+        /\bwindows\b/i.test(userAgent) ||
+        (/\blinux\b/i.test(userAgent) && !/\bandroid\b/i.test(userAgent))
+    );
+};
+
 export const useAppBootstrap = (
     coreClient: CoreClient,
     playlistClient: DesktopPlaylistEditor,
 ) => {
     const isMacOS = detectMacOS();
     const isNativePipPlatform = detectNativePipPlatform();
+    const isDesktopWindowControlsPlatform = detectDesktopWindowControlsPlatform();
     const player = usePlaybackController(coreClient);
     const history = usePlaybackHistory();
     const tracks = useMediaTracks(coreClient, () => player.state.media.url, history);
@@ -90,6 +99,17 @@ export const useAppBootstrap = (
         onToggleFullscreen,
     } = useFullscreenTransition(player.toggleFullscreen);
 
+    const exitPlaybackFullscreen = async (isCurrentStop: () => boolean) => {
+        if (!isDesktopWindowControlsPlatform) return;
+        try {
+            await player.exitFullscreen(isCurrentStop);
+        } catch (error) {
+            console.warn("Failed to exit fullscreen after playback", error);
+        } finally {
+            if (isCurrentStop()) resetFullscreenTransition();
+        }
+    };
+
     const playerHeaderRef = ref<{ $el?: HTMLElement } | null>(null);
 
     const nowPlaying = useNowPlayingState({
@@ -115,11 +135,11 @@ export const useAppBootstrap = (
     const isPlaybackActive = computed(() => player.state.media.isFileLoaded);
     const navActivePanel = computed<SideActionId | null>(() =>
         isPlaybackActive.value ? null : activePanel.value,
-    );
+                                                        );
     const hasAudioTracks = computed(() => tracks.audioTracks.value.length > 0);
     const hasSubTracks = computed(() =>
         tracks.subTracks.value.some((track) => track.id !== 0),
-    );
+                                 );
 
     const setWindowControlsVisible = async (visible: boolean) => {
         if (!isTauriRuntime()) return;
@@ -193,6 +213,7 @@ export const useAppBootstrap = (
         triggerFullscreenTransition,
         resetFullscreenTransition,
         onToggleFullscreen,
+        exitPlaybackFullscreen,
         playerHeaderRef,
         nowPlaying,
         ui,

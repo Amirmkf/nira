@@ -124,7 +124,7 @@ fn should_start_network_at_root(app: &tauri::AppHandle) -> bool {
     .ok()
     .flatten()
     .as_deref()
-        == Some("On")
+    == Some("On")
 }
 
 fn create_network_playback_key(
@@ -212,24 +212,24 @@ pub(crate) async fn browse_connection(
             Ok(NetworkBrowseResult {
                 path: result.path,
                 entries: result
-                    .entries
-                    .into_iter()
-                    .map(|entry| {
-                        network_browse_entry(
-                            &connection.id,
-                            protocol,
-                            &parent_path,
-                            NetworkBrowseEntryInput::new(
-                                entry.name,
-                                entry.path,
-                                entry.is_dir,
-                                entry.size,
-                                entry.modified_at,
-                                entry.created_at,
-                            ),
-                        )
-                    })
-                    .collect(),
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    network_browse_entry(
+                        &connection.id,
+                        protocol,
+                        &parent_path,
+                        NetworkBrowseEntryInput::new(
+                            entry.name,
+                            entry.path,
+                            entry.is_dir,
+                            entry.size,
+                            entry.modified_at,
+                            entry.created_at,
+                        ),
+                    )
+                })
+                .collect(),
             })
         }
         BrowseProtocol::Dlna => {
@@ -240,24 +240,24 @@ pub(crate) async fn browse_connection(
             Ok(NetworkBrowseResult {
                 path: result.path,
                 entries: result
-                    .entries
-                    .into_iter()
-                    .map(|entry| {
-                        network_browse_entry(
-                            &connection.id,
-                            protocol,
-                            &parent_path,
-                            NetworkBrowseEntryInput::new(
-                                entry.name,
-                                entry.path,
-                                entry.is_dir,
-                                entry.size,
-                                entry.modified_at,
-                                None,
-                            ),
-                        )
-                    })
-                    .collect(),
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    network_browse_entry(
+                        &connection.id,
+                        protocol,
+                        &parent_path,
+                        NetworkBrowseEntryInput::new(
+                            entry.name,
+                            entry.path,
+                            entry.is_dir,
+                            entry.size,
+                            entry.modified_at,
+                            None,
+                        ),
+                    )
+                })
+                .collect(),
             })
         }
         BrowseProtocol::Smb => {
@@ -267,24 +267,24 @@ pub(crate) async fn browse_connection(
             Ok(NetworkBrowseResult {
                 path: result.path,
                 entries: result
-                    .entries
-                    .into_iter()
-                    .map(|entry| {
-                        network_browse_entry(
-                            &connection.id,
-                            protocol,
-                            &parent_path,
-                            NetworkBrowseEntryInput::new(
-                                entry.name,
-                                entry.path,
-                                entry.is_dir,
-                                entry.size,
-                                entry.modified_at,
-                                None,
-                            ),
-                        )
-                    })
-                    .collect(),
+                .entries
+                .into_iter()
+                .map(|entry| {
+                    network_browse_entry(
+                        &connection.id,
+                        protocol,
+                        &parent_path,
+                        NetworkBrowseEntryInput::new(
+                            entry.name,
+                            entry.path,
+                            entry.is_dir,
+                            entry.size,
+                            entry.modified_at,
+                            None,
+                        ),
+                    )
+                })
+                .collect(),
             })
         }
     }
@@ -317,11 +317,12 @@ pub(crate) async fn discover_connections(
             friendly_name: item.friendly_name,
             server: item.server,
             st: Some(item.st),
+            smb_aliases: Vec::new(),
         };
         let result = dlna::discover_devices_with_callback(app, deadline, |item| {
             emit_discovered_connection(app, scan_id, to_connection(item));
         })
-        .await;
+            .await;
         Some(result.map(|devices| devices.into_iter().map(to_connection).collect()))
     };
     let scan_smb = async {
@@ -335,11 +336,12 @@ pub(crate) async fn discover_connections(
             friendly_name: item.friendly_name,
             server: item.server,
             st: Some(item.service_type),
+            smb_aliases: item.smb_aliases,
         };
         let result = smb::discover_devices_with_callback(deadline, |item| {
             emit_discovered_connection(app, scan_id, to_connection(item));
         })
-        .await;
+            .await;
         Some(result.map(|devices| devices.into_iter().map(to_connection).collect()))
     };
 
@@ -453,6 +455,7 @@ mod tests {
             friendly_name: None,
             server: None,
             st: None,
+            smb_aliases: Vec::new(),
         };
         let devices = combine_discovery_results(
             Some(Err("DLNA unavailable".into())),

@@ -136,17 +136,17 @@ impl PlaybackAdjustmentsState {
     fn merge(self, incoming: PlaybackAdjustmentsState) -> PlaybackAdjustmentsState {
         PlaybackAdjustmentsState {
             global_color_adjustments_enabled: incoming
-                .global_color_adjustments_enabled
-                .or(self.global_color_adjustments_enabled),
+            .global_color_adjustments_enabled
+            .or(self.global_color_adjustments_enabled),
             global_color_adjustments: incoming
-                .global_color_adjustments
-                .or(self.global_color_adjustments),
+            .global_color_adjustments
+            .or(self.global_color_adjustments),
             global_crop_zoom_enabled: incoming
-                .global_crop_zoom_enabled
-                .or(self.global_crop_zoom_enabled),
+            .global_crop_zoom_enabled
+            .or(self.global_crop_zoom_enabled),
             global_crop_zoom: incoming
-                .global_crop_zoom
-                .or(self.global_crop_zoom),
+            .global_crop_zoom
+            .or(self.global_crop_zoom),
         }
     }
 }
@@ -264,6 +264,8 @@ pub struct NetworkState {
     pub sort_field: Option<String>,
     #[serde(default)]
     pub sort_direction: Option<String>,
+    #[serde(default)]
+    pub connection_sort_mode: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -342,15 +344,15 @@ fn playlist_state_from_ui(state: &UiState) -> Option<playlist_store::PlaylistPer
             id: playlist.id,
             name: playlist.name,
             entries: playlist
-                .entries
-                .into_iter()
-                .map(|entry| playlist_store::PersistedPlaylistEntry {
-                    path: entry.path,
-                    title: entry.title,
-                    artwork_ref: entry.icon_url,
-                    added_at: entry.added_at,
-                })
-                .collect(),
+            .entries
+            .into_iter()
+            .map(|entry| playlist_store::PersistedPlaylistEntry {
+                path: entry.path,
+                title: entry.title,
+                artwork_ref: entry.icon_url,
+                added_at: entry.added_at,
+            })
+            .collect(),
             created_at: playlist.created_at,
         })
         .collect::<Vec<_>>();
@@ -360,14 +362,14 @@ fn playlist_state_from_ui(state: &UiState) -> Option<playlist_store::PlaylistPer
                 id: "default".to_string(),
                 name: "Default Playlist".to_string(),
                 entries: entries
-                    .iter()
-                    .map(|entry| playlist_store::PersistedPlaylistEntry {
-                        path: entry.path.clone(),
-                        title: entry.title.clone(),
-                        artwork_ref: entry.icon_url.clone(),
-                        added_at: entry.added_at,
-                    })
-                    .collect(),
+                .iter()
+                .map(|entry| playlist_store::PersistedPlaylistEntry {
+                    path: entry.path.clone(),
+                    title: entry.title.clone(),
+                    artwork_ref: entry.icon_url.clone(),
+                    added_at: entry.added_at,
+                })
+                .collect(),
                 created_at: 0,
             });
         }
@@ -436,9 +438,9 @@ pub fn load_ui_state(app: &tauri::AppHandle) -> Result<UiState, String> {
 
 fn stored_setting_value(state: &UiState, label: &str) -> Option<String> {
     state.settings.as_ref()?.groups.as_ref()?.iter()
-        .flat_map(|group| &group.items)
-        .find(|item| item.label == label)
-        .map(|item| item.value.trim().to_string())
+    .flat_map(|group| &group.items)
+    .find(|item| item.label == label)
+    .map(|item| item.value.trim().to_string())
 }
 
 fn load_stored_setting_value(app: &tauri::AppHandle, label: &str) -> Result<Option<String>, String> {
@@ -463,34 +465,34 @@ const YTDL_COOKIES_FROM_BROWSER_LABEL: &str = "NIRA_YTDL_COOKIES_FROM_BROWSER";
 
 pub fn load_ytdl_cookies_from_browser(app: &tauri::AppHandle) -> Option<String> {
     load_setting_value(app, YTDL_COOKIES_FROM_BROWSER_LABEL)
-        .ok()
-        .flatten()
-        .filter(|v| v != "Off")
+    .ok()
+    .flatten()
+    .filter(|v| v != "Off")
 }
 
 const YTDL_MAX_RESOLUTION_LABEL: &str = "NIRA_YTDL_MAX_RESOLUTION";
 
 pub fn load_ytdl_max_height(app: &tauri::AppHandle) -> u32 {
     load_setting_value(app, YTDL_MAX_RESOLUTION_LABEL)
+    .ok()
+    .flatten()
+    .and_then(|v| {
+        v.trim_end_matches('p')
+        .parse::<u32>()
         .ok()
-        .flatten()
-        .and_then(|v| {
-            v.trim_end_matches('p')
-                .parse::<u32>()
-                .ok()
-                .filter(|&h| h > 0)
-        })
-        .unwrap_or(1080)
+        .filter(|&h| h > 0)
+    })
+    .unwrap_or(1080)
 }
 
 const YTDL_VIDEO_CODEC_LABEL: &str = "NIRA_YTDL_VIDEO_CODEC";
 
 pub(crate) fn load_ytdl_video_codec(app: &tauri::AppHandle) -> crate::ytdlp::YtdlpVideoCodec {
     load_setting_value(app, YTDL_VIDEO_CODEC_LABEL)
-        .ok()
-        .flatten()
-        .map(|value| crate::ytdlp::YtdlpVideoCodec::from_setting(&value))
-        .unwrap_or_default()
+    .ok()
+    .flatten()
+    .map(|value| crate::ytdlp::YtdlpVideoCodec::from_setting(&value))
+    .unwrap_or_default()
 }
 
 pub fn save_ui_state(app: &tauri::AppHandle, state: UiState) -> Result<(), String> {
@@ -750,9 +752,9 @@ mod tests {
         let restored: UiState = serde_json::from_str(&json).expect("deserialize ui state");
 
         assert!(restored
-            .audio
-            .expect("audio settings")
-            .passthrough_enabled());
+                .audio
+                .expect("audio settings")
+                .passthrough_enabled());
     }
 
     #[test]
@@ -784,15 +786,15 @@ mod tests {
     fn playlist_entry_title_defaults_for_legacy_ui_state_json() {
         let json = r#"{
             "playlists": [{
-                "id": "pl_1",
-                "name": "Legacy",
-                "entries": [{
-                    "path": "/media/legacy.mp4",
-                    "addedAt": 123
-                }],
-                "createdAt": 100
+            "id": "pl_1",
+            "name": "Legacy",
+            "entries": [{
+            "path": "/media/legacy.mp4",
+            "addedAt": 123
+            }],
+            "createdAt": 100
             }]
-        }"#;
+            }"#;
 
         let restored: UiState = serde_json::from_str(json).expect("deserialize ui state");
         let title = restored

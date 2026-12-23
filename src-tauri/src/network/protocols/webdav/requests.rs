@@ -21,12 +21,12 @@ impl DirectoryQuery {
         proxy_key: Option<&str>,
     ) -> bool {
         self.connection.id == connection.id
-            && self.connection.base_url == connection.base_url
-            && self.connection.username == connection.username
-            && self.connection.password == connection.password
-            && self.connection.tls_certificate_der == connection.tls_certificate_der
-            && self.path == path
-            && self.proxy_key.as_deref() == proxy_key
+        && self.connection.base_url == connection.base_url
+        && self.connection.username == connection.username
+        && self.connection.password == connection.password
+        && self.connection.tls_certificate_der == connection.tls_certificate_der
+        && self.path == path
+        && self.proxy_key.as_deref() == proxy_key
     }
 }
 
@@ -74,8 +74,8 @@ impl DirectoryRequests {
         self.in_flight.push(InFlightRequest {
             query: Arc::downgrade(&query),
             future: future
-                .downgrade()
-                .expect("new directory future has not been polled"),
+            .downgrade()
+            .expect("new directory future has not been polled"),
         });
         Some(future)
     }
@@ -126,8 +126,10 @@ mod tests {
             base_url: "https://example.test/dav".into(),
             username: "user".into(),
             password: "password".into(),
+            smb_use_explicit_credentials: None,
             default_path: "/".into(),
             tls_certificate_der: None,
+            added_order: None,
         }
     }
 
@@ -183,8 +185,8 @@ mod tests {
         ];
         let waiters = queries.map(|(connection, path, proxy)| {
             requests
-                .find_or_start(connection, path, proxy, pending_request)
-                .unwrap()
+            .find_or_start(connection, path, proxy, pending_request)
+            .unwrap()
         });
         assert_eq!(requests.in_flight.len(), waiters.len());
     }
@@ -196,21 +198,21 @@ mod tests {
         let mut waiters = (0..MAX_IN_FLIGHT_REQUESTS)
             .map(|index| {
                 requests
-                    .find_or_start(&connection, &format!("/{index}"), None, pending_request)
-                    .unwrap()
+                .find_or_start(&connection, &format!("/{index}"), None, pending_request)
+                .unwrap()
             })
             .collect::<Vec<_>>();
 
         assert!(requests
-            .find_or_start(&connection, "/overflow", None, pending_request)
-            .is_none());
+                .find_or_start(&connection, "/overflow", None, pending_request)
+                .is_none());
         let removed = requests.in_flight.last().unwrap();
         drop(waiters.pop());
         assert!(removed.query.upgrade().is_none());
         assert!(removed.future.upgrade().is_none());
         assert!(requests
-            .find_or_start(&connection, "/overflow", None, pending_request)
-            .is_some());
+                .find_or_start(&connection, "/overflow", None, pending_request)
+                .is_some());
         assert_eq!(requests.in_flight.len(), MAX_IN_FLIGHT_REQUESTS);
     }
 }

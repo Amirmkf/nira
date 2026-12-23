@@ -7,11 +7,12 @@ mod hdr_output;
 mod series_match;
 mod ytdlp;
 
-pub(crate) use disc_image::disc_image_protocol;
+pub(crate) use disc_image::{disc_image_protocol, probe_remote_disc_image, DiscImageProbe};
 pub(crate) use handle::MpvHandle;
 pub(crate) use ytdlp::{try_resolve as try_resolve_with_ytdlp, ResolvedMpvMedia};
 
-pub(crate) const USE_SMB_STREAM_PROXY: bool = true;
+use crate::media_gateway::HttpSourceOptions;
+
 pub(crate) const USE_WEBDAV_STREAM_PROXY: bool = true;
 
 // mpv 0.38.0 (libmpv client API 2.3) inserted the optional `index` parameter before `options` in `loadfile`.
@@ -21,54 +22,19 @@ pub(crate) fn loadfile_supports_insert_index() -> bool {
     (unsafe { ffi::mpv_client_api_version() } as u64) >= MPV_API_VERSION_LOADFILE_INSERT_INDEX
 }
 
-pub(crate) fn register_stream_basic_auth(playback_url: &str, username: &str, password: &str) {
-    crate::media_gateway::register_basic_auth(playback_url, username, password);
-}
-
-pub(crate) fn prepare_network_stream_url(
-    protocol: &str,
-    url: &str,
-    username: &str,
-    password: &str,
-    tls_certificate_der: Option<&str>,
-) -> Result<String, String> {
-    crate::media_gateway::register_tls_certificate(url, tls_certificate_der);
-    let username = username.trim();
-    if username.is_empty() {
-        return Ok(url.to_string());
+pub(crate) fn rewrite_webdav_stream_url(url: &str, options: HttpSourceOptions) -> Option<String> {
+    if USE_WEBDAV_STREAM_PROXY {
+        crate::media_gateway::create_loopback_http_media_url_with_options(url, options)
+    } else {
+        crate::media_gateway::create_loopback_http_media_url_with_options(url, options)
     }
-
-    register_stream_basic_auth(url, username, password);
-    let protocol = protocol.trim().to_ascii_lowercase();
-    if matches!(protocol.as_str(), "smb" | "samba") && !USE_SMB_STREAM_PROXY {
-        return crate::network::protocols::smb::playback_url_with_credentials(
-            url,
-            username,
-            password,
-        );
-    }
-
-    Ok(url.to_string())
 }
 
 pub(crate) fn rewrite_network_stream_url(protocol: &str, url: &str) -> Option<String> {
     let protocol = protocol.trim().to_ascii_lowercase();
     match protocol.as_str() {
-        "webdav" => {
-            if USE_WEBDAV_STREAM_PROXY {
-                crate::media_gateway::create_loopback_http_media_url(url)
-                    .or_else(|| crate::media_gateway::create_loopback_https_media_url(url))
-            } else {
-                crate::media_gateway::create_loopback_http_media_url(url)
-            }
-        }
-        "smb" | "samba" => {
-            if USE_SMB_STREAM_PROXY {
-                crate::media_gateway::create_loopback_smb_media_url(url)
-            } else {
-                None
-            }
-        }
+        "webdav" => rewrite_webdav_stream_url(url, HttpSourceOptions::default()),
+        "smb" | "samba" => crate::media_gateway::create_loopback_smb_media_url(url),
         _ => crate::media_gateway::create_loopback_http_media_url(url)
             .or_else(|| crate::media_gateway::create_loopback_https_media_url(url))
             .or_else(|| crate::media_gateway::create_loopback_smb_media_url(url)),

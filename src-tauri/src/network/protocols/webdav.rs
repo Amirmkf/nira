@@ -9,15 +9,15 @@ use url::Url;
 mod requests;
 
 const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:">
-  <d:prop>
+    <d:propfind xmlns:d="DAV:">
+    <d:prop>
     <d:displayname/>
     <d:resourcetype/>
     <d:getcontentlength/>
     <d:getlastmodified/>
     <d:creationdate/>
-  </d:prop>
-</d:propfind>"#;
+    </d:prop>
+    </d:propfind>"#;
 
 const BROWSE_CLIENT_LIMIT: usize = 16;
 const MAX_WEBDAV_XML_BYTES: usize = 4 * 1024 * 1024;
@@ -82,13 +82,13 @@ fn decode_segment(value: &str) -> String {
 
 fn decode_path_segments(url: &Url) -> Vec<String> {
     url.path_segments()
-        .map(|segments| {
-            segments
-                .filter(|segment| !segment.is_empty())
-                .map(decode_segment)
-                .collect()
-        })
-        .unwrap_or_default()
+    .map(|segments| {
+        segments
+        .filter(|segment| !segment.is_empty())
+        .map(decode_segment)
+        .collect()
+    })
+    .unwrap_or_default()
 }
 
 fn parse_base_url(connection: &NetworkConnectionRecord) -> Result<Url, String> {
@@ -183,16 +183,16 @@ fn apply_auth(
 
 fn node_text(node: roxmltree::Node<'_, '_>, tag_name: &str) -> Option<String> {
     node.descendants()
-        .find(|item| item.is_element() && item.tag_name().name().eq_ignore_ascii_case(tag_name))
-        .and_then(|item| item.text())
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty())
+    .find(|item| item.is_element() && item.tag_name().name().eq_ignore_ascii_case(tag_name))
+    .and_then(|item| item.text())
+    .map(|text| text.trim().to_string())
+    .filter(|text| !text.is_empty())
 }
 
 fn href_to_absolute_url(request_url: &Url, href: &str) -> Option<Url> {
     Url::parse(href)
-        .ok()
-        .or_else(|| request_url.join(href).ok())
+    .ok()
+    .or_else(|| request_url.join(href).ok())
 }
 
 fn to_connection_path(root_segments: &[String], url: &Url) -> Option<String> {
@@ -266,10 +266,10 @@ async fn request_directory(
     let send = |client: &Client| {
         apply_auth(
             client
-                .request(propfind.clone(), target_url.clone())
-                .header("Depth", "1")
-                .header("Content-Type", "application/xml; charset=utf-8")
-                .body(PROPFIND_BODY),
+            .request(propfind.clone(), target_url.clone())
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(PROPFIND_BODY),
             connection,
         )
         .send()
@@ -280,21 +280,21 @@ async fn request_directory(
         Ok(response) => response,
         Err(error)
             if saved_certificate.is_none()
-                && proxy_key.is_none()
-                && base_url.scheme() == "https"
-                && crate::network::tls::is_certificate_error(&error) =>
-        {
-            let strict_error = error.to_string();
-            let certificate = crate::network::tls::trust_local_certificate(
-                app,
-                connection,
-                &target_url,
-            )
-            .await
-            .map_err(|trust_error| format!("{strict_error}; {trust_error}"))?;
-            let client = browse_client(proxy_key, Some(&certificate))?;
-            send(&client).await.map_err(|error| error.to_string())?
-        }
+            && proxy_key.is_none()
+            && base_url.scheme() == "https"
+            && crate::network::tls::is_certificate_error(&error) =>
+            {
+                let strict_error = error.to_string();
+                let certificate = crate::network::tls::trust_local_certificate(
+                    app,
+                    connection,
+                    &target_url,
+                )
+                    .await
+                    .map_err(|trust_error| format!("{strict_error}; {trust_error}"))?;
+                let client = browse_client(proxy_key, Some(&certificate))?;
+                send(&client).await.map_err(|error| error.to_string())?
+            }
         Err(error) => return Err(error.to_string()),
     };
 
@@ -310,48 +310,48 @@ async fn request_directory(
     for response_node in document
         .descendants()
         .filter(|item| item.is_element() && item.tag_name().name().eq_ignore_ascii_case("response"))
-    {
-        let Some(href) = node_text(response_node, "href") else {
-            continue;
-        };
-        let Some(href_url) = href_to_absolute_url(&target_url, &href) else {
-            continue;
-        };
-        let Some(connection_path) = to_connection_path(&root_segments, &href_url) else {
-            continue;
-        };
+        {
+            let Some(href) = node_text(response_node, "href") else {
+                continue;
+            };
+            let Some(href_url) = href_to_absolute_url(&target_url, &href) else {
+                continue;
+            };
+            let Some(connection_path) = to_connection_path(&root_segments, &href_url) else {
+                continue;
+            };
 
-        if normalize_path(&connection_path) == normalized_path {
-            continue;
+            if normalize_path(&connection_path) == normalized_path {
+                continue;
+            }
+
+            let is_dir = response_node.descendants().any(|item| {
+                item.is_element() && item.tag_name().name().eq_ignore_ascii_case("collection")
+            });
+            let name = connection_path
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+
+            let size =
+                node_text(response_node, "getcontentlength").and_then(|value| value.parse().ok());
+            let modified_at = node_text(response_node, "getlastmodified");
+            let created_at = node_text(response_node, "creationdate");
+
+            entries.push(WebdavBrowseEntry {
+                name,
+                path: connection_path,
+                is_dir,
+                size,
+                modified_at,
+                created_at,
+            });
         }
-
-        let is_dir = response_node.descendants().any(|item| {
-            item.is_element() && item.tag_name().name().eq_ignore_ascii_case("collection")
-        });
-        let name = connection_path
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if name.is_empty() {
-            continue;
-        }
-
-        let size =
-            node_text(response_node, "getcontentlength").and_then(|value| value.parse().ok());
-        let modified_at = node_text(response_node, "getlastmodified");
-        let created_at = node_text(response_node, "creationdate");
-
-        entries.push(WebdavBrowseEntry {
-            name,
-            path: connection_path,
-            is_dir,
-            size,
-            modified_at,
-            created_at,
-        });
-    }
 
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
 
@@ -369,7 +369,7 @@ pub fn build_playback_url(
     let base_url = parse_base_url(connection)?;
     let root_segments = decode_path_segments(&base_url);
     build_target_url(&base_url, &root_segments, &safe_path)
-        .map(|target| target.to_string())
+    .map(|target| target.to_string())
 }
 
 #[cfg(test)]
@@ -385,8 +385,10 @@ mod tests {
             base_url: base_url.to_string(),
             username: String::new(),
             password: String::new(),
+            smb_use_explicit_credentials: None,
             default_path: "/".to_string(),
             tls_certificate_der: None,
+            added_order: None,
         }
     }
 

@@ -72,6 +72,20 @@ const parseDlnaKey = (
     }
 };
 
+const smbDisplayUrl = (key: string) => {
+    try {
+        const url = new URL(key);
+        const hasSession = /^#nira-smb-session=[0-9a-f-]{36}$/i.test(url.hash);
+        if (!hasSession && !url.username && !url.password) return key;
+        url.password = "";
+        url.username = "";
+        if (hasSession) url.hash = "";
+        return url.href;
+    } catch {
+        return key.replace(/^(smb:\/\/)[^/?#]*@/i, "$1");
+    }
+};
+
 const parsePlaybackDisplaySource = (key: string): PlaybackDisplaySource => {
     const niraWebdav = parseWebdavKey(key, NIRA_WEBDAV_KEY_PREFIX);
     if (niraWebdav) {
@@ -109,7 +123,7 @@ const parsePlaybackDisplaySource = (key: string): PlaybackDisplaySource => {
     if (/^smb:\/\//i.test(key)) {
         return {
             kind: "smb",
-            url: key,
+            url: smbDisplayUrl(key),
         };
     }
 

@@ -32,10 +32,10 @@ const menuStyle = ref<Record<string, string>>({});
 const normalizedOptions = computed<SelectOption[]>(() =>
     props.options.map((option) =>
         typeof option === "string"
-            ? { value: option, label: option }
-            : option,
-    ),
-);
+        ? { value: option, label: option }
+        : option,
+                     ),
+                                                  );
 
 const selectedOption = computed(
     () =>
@@ -92,19 +92,19 @@ const updateMenuPosition = () => {
 
     menuStyle.value = shouldOpenTop
         ? {
-              ...themeVariables,
-              left: `${rect.left}px`,
-              width: `${rect.width}px`,
-              bottom: `${viewportHeight - rect.top + gap}px`,
-              maxHeight: `${maxHeight}px`,
-          }
+            ...themeVariables,
+            left: `${rect.left}px`,
+            width: `${rect.width}px`,
+            bottom: `${viewportHeight - rect.top + gap}px`,
+            maxHeight: `${maxHeight}px`,
+        }
         : {
-              ...themeVariables,
-              left: `${rect.left}px`,
-              width: `${rect.width}px`,
-              top: `${rect.bottom + gap}px`,
-              maxHeight: `${maxHeight}px`,
-          };
+            ...themeVariables,
+            left: `${rect.left}px`,
+            width: `${rect.width}px`,
+            top: `${rect.bottom + gap}px`,
+            maxHeight: `${maxHeight}px`,
+        };
 };
 
 const open = () => {
@@ -163,7 +163,7 @@ const onKeydown = (event: KeyboardEvent) => {
     }
 };
 
-const onDocumentPointerDown = (event: PointerEvent) => {
+const onDocumentInteraction = (event: Event) => {
     if (!isOpen.value) return;
     const target = event.target as Node | null;
     if (
@@ -190,13 +190,15 @@ watch(
 );
 
 onMounted(() => {
-    document.addEventListener("pointerdown", onDocumentPointerDown);
+    document.addEventListener("pointerdown", onDocumentInteraction);
+    document.addEventListener("focusin", onDocumentInteraction);
     document.addEventListener("scroll", updateMenuPosition, true);
     window.addEventListener("resize", updateMenuPosition);
 });
 
 onBeforeUnmount(() => {
-    document.removeEventListener("pointerdown", onDocumentPointerDown);
+    document.removeEventListener("pointerdown", onDocumentInteraction);
+    document.removeEventListener("focusin", onDocumentInteraction);
     document.removeEventListener("scroll", updateMenuPosition, true);
     window.removeEventListener("resize", updateMenuPosition);
 });
@@ -206,7 +208,7 @@ onBeforeUnmount(() => {
     <div
         class="panel__custom-select"
         :class="{ 'panel__custom-select--open': isOpen }"
-    >
+        >
         <button
             ref="trigger"
             class="panel__custom-select-trigger"
@@ -217,7 +219,7 @@ onBeforeUnmount(() => {
             :disabled="!normalizedOptions.length"
             @click.stop="toggle"
             @keydown="onKeydown"
-        >
+            >
             <span class="panel__custom-select-value">
                 {{ selectedOption?.label ?? "" }}
             </span>
@@ -235,7 +237,7 @@ onBeforeUnmount(() => {
                 :style="menuStyle"
                 role="listbox"
                 :aria-label="ariaLabel"
-            >
+                >
                 <button
                     v-for="(option, optionIndex) in normalizedOptions"
                     :key="option.value"
@@ -251,7 +253,7 @@ onBeforeUnmount(() => {
                     :aria-selected="option.value === modelValue"
                     @mouseenter="activeOptionIndex = optionIndex"
                     @click="choose(option)"
-                >
+                    >
                     {{ option.label }}
                 </button>
             </div>

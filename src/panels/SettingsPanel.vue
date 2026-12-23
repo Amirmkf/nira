@@ -81,20 +81,20 @@ const {
 
 const languageSetting = computed(() =>
     settingGroups.value
-        .flatMap((group) => group.items)
-        .find((item) => item.label === LANGUAGE_SETTING_LABEL),
-);
+    .flatMap((group) => group.items)
+    .find((item) => item.label === LANGUAGE_SETTING_LABEL),
+                                );
 const settingsLocale = computed<SettingsLocale>(() =>
     normalizeSettingsLocale(languageSetting.value?.value),
-);
+                                               );
 const tr = (text: string | undefined | null): string =>
     translateSettingsText(settingsLocale.value, text);
 const itemLabel = (item: SettingItem): string =>
     translateSettingItemLabel(settingsLocale.value, item);
 const itemPlaceholder = (item: SettingItem): string | undefined =>
     "placeholder" in item && item.placeholder
-        ? tr(item.placeholder)
-        : undefined;
+    ? tr(item.placeholder)
+    : undefined;
 const itemBrowseTitle = (item: SettingItem): string =>
     tr("browseTitle" in item ? item.browseTitle ?? "Browse" : "Browse");
 const itemOptions = (item: Extract<SettingItem, { type: "select" }>) =>
@@ -102,6 +102,16 @@ const itemOptions = (item: Extract<SettingItem, { type: "select" }>) =>
         value: option,
         label: translateSettingOption(settingsLocale.value, option),
     }));
+
+const literalInputAttributes = {
+    autocapitalize: "none",
+    autocorrect: "off",
+    spellcheck: "false",
+};
+
+const isSubtitleApiKey = (item: SettingItem): boolean =>
+    item.label === OPENSUBTITLES_API_KEY_SETTING_LABEL ||
+    item.label === SUBSOURCE_API_KEY_SETTING_LABEL;
 
 const onNumberSettingChange = (
     item: Extract<SettingItem, { type: "number" }>,
@@ -149,7 +159,7 @@ const shouldShowAudioRetry = computed(
     () =>
         Boolean(audioOutputError.value) ||
         (audioOutputStatus.value.activeMode === "null_output" &&
-            Boolean(audioOutputStatus.value.inputCodec)),
+         Boolean(audioOutputStatus.value.inputCodec)),
 );
 
 const isLinuxPlatform =
@@ -259,17 +269,17 @@ const visibleOnlineSubtitleItems = (group: SettingGroup): SettingItem[] => {
 
 const displayedGroupItems = (group: SettingGroup): SettingItem[] =>
     group.title === ONLINE_SUBTITLES_SETTING_GROUP_TITLE
-        ? visibleOnlineSubtitleItems(group)
-        : visibleItems(group);
+    ? visibleOnlineSubtitleItems(group)
+    : visibleItems(group);
 
 const shouldShowGroup = (group: SettingGroup): boolean =>
     displayedGroupItems(group).length > 0;
 
 const toAnchorId = (rawTitle: string): string =>
     `settings-sec-${rawTitle
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "")}`;
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]+/g, "-")
+                    .replace(/^-|-$/g, "")}`;
 
 const activeSectionAnchor = ref("settings-sec-remote");
 
@@ -357,9 +367,9 @@ const hasEnabledShaderInCurrentMode = computed(
 );
 const shaderModeHintText = computed(() =>
     isAnimeModeRenderingMode.value
-        ? tr("Anime Mode: Auto-detect anime videos and apply shaders only for anime.")
-        : tr("General Mode: Selected shaders will be applied to all videos."),
-);
+    ? tr("Anime Mode: Auto-detect anime videos and apply shaders only for anime.")
+    : tr("General Mode: Selected shaders will be applied to all videos."),
+                                   );
 
 watch(
     selectedShaderFiles,
@@ -397,7 +407,7 @@ onBeforeUnmount(() => {
                     <span
                         v-if="shouldShowUpdateHint"
                         class="panel__update-hint"
-                    >
+                        >
                         {{ tr(updateHintText) }}
                     </span>
                     <button
@@ -405,12 +415,12 @@ onBeforeUnmount(() => {
                         type="button"
                         :disabled="isUpdateButtonDisabled"
                         @click="installUpdate"
-                    >
+                        >
                         <span
                             v-if="isUpdateRetry"
                             class="panel__status-icon panel__status-icon--failed"
                             aria-hidden="true"
-                        >
+                            >
                             <svg class="panel__status-icon-svg" viewBox="0 0 20 20">
                                 <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" />
                             </svg>
@@ -424,12 +434,12 @@ onBeforeUnmount(() => {
                     type="button"
                     :disabled="isSetDefaultButtonDisabled || isApplyingMediaAssociation"
                     @click="setMediaAssociationToNira"
-                >
+                    >
                     <span
                         v-if="isSetDefaultSuccess"
                         class="panel__status-icon panel__status-icon--success"
                         aria-hidden="true"
-                    >
+                        >
                         <svg class="panel__status-icon-svg" viewBox="0 0 20 20">
                             <path d="M4.5 10.5l3.4 3.4 7.6-7.8" />
                         </svg>
@@ -450,7 +460,7 @@ onBeforeUnmount(() => {
             v-if="settingAnchors.length > 1"
             class="settings-anchor-bar"
             :aria-label="tr('Settings categories')"
-        >
+            >
             <button
                 v-for="anchor in settingAnchors"
                 :key="anchor.id"
@@ -458,7 +468,7 @@ onBeforeUnmount(() => {
                 class="settings-anchor-btn"
                 :class="{ 'settings-anchor-btn--active': activeSectionAnchor === anchor.id }"
                 @click="scrollToSettingSection(anchor.id)"
-            >
+                >
                 {{ anchor.label }}
             </button>
         </nav>
@@ -466,7 +476,7 @@ onBeforeUnmount(() => {
             v-if="remoteControlStatus || remoteControlError"
             id="settings-sec-remote"
             class="panel__section panel__remote-control"
-        >
+            >
             <div class="panel__remote-shell" :class="{ 'panel__remote-shell--disabled': remoteControlStatus && !remoteControlStatus.enabled }">
                 <div class="panel__remote-header">
                     <div class="panel__remote-heading">
@@ -489,7 +499,7 @@ onBeforeUnmount(() => {
                             :disabled="isLoadingRemoteControl || !remoteControlStatus"
                             :aria-label="tr('Enable Remote Controller')"
                             @change="onRemoteControlToggle"
-                        />
+                            />
                         <span class="panel__toggle-track"><span class="panel__toggle-thumb"></span></span>
                     </label>
                 </div>
@@ -508,7 +518,7 @@ onBeforeUnmount(() => {
                             class="panel__action panel__action--ghost panel__action--compact"
                             type="button"
                             @click="disconnectRemoteControlDevices"
-                        >
+                            >
                             {{ tr("Disconnect all") }}
                         </button>
                         <button
@@ -516,7 +526,7 @@ onBeforeUnmount(() => {
                             type="button"
                             :disabled="isLoadingRemoteControl || !remoteControlStatus?.enabled"
                             @click="showRemoteControl"
-                        >
+                            >
                             {{ isLoadingRemoteControl ? tr("Preparing…") : tr("Show QR Code") }}
                         </button>
                     </div>
@@ -531,7 +541,7 @@ onBeforeUnmount(() => {
             :seconds-remaining="remoteQrSecondsRemaining"
             :locale="settingsLocale"
             @close="closeRemoteQrDialog"
-        />
+            />
         <div v-if="isLoading" class="panel__skeleton">
             <div class="panel__skeleton-row"></div>
             <div class="panel__skeleton-row"></div>
@@ -550,19 +560,19 @@ onBeforeUnmount(() => {
                 :id="toAnchorId(group.title)"
                 class="panel__section"
                 v-show="shouldShowGroup(group)"
-            >
+                >
                 <div class="panel__subtitle panel__subtitle--large">
                     {{ tr(group.title) }}
                 </div>
                 <div
                     v-if="group.title === ONLINE_SUBTITLES_SETTING_GROUP_TITLE"
                     class="panel__section-toolbar"
-                >
+                    >
                     <div
                         class="panel__tabs"
                         role="tablist"
                         :aria-label="tr('Online subtitle providers')"
-                    >
+                        >
                         <button
                             v-for="tab in onlineSubtitleTabs"
                             :key="tab.id"
@@ -574,7 +584,7 @@ onBeforeUnmount(() => {
                             role="tab"
                             :aria-selected="activeOnlineSubtitleTab === tab.id"
                             @click="activeOnlineSubtitleTab = tab.id"
-                        >
+                            >
                             {{ tab.label }}
                         </button>
                     </div>
@@ -583,7 +593,7 @@ onBeforeUnmount(() => {
                             v-if="onlineSubtitleCacheStatus"
                             class="panel__cache-status"
                             role="status"
-                        >
+                            >
                             {{ tr(onlineSubtitleCacheStatus) }}
                         </div>
                         <button
@@ -591,7 +601,7 @@ onBeforeUnmount(() => {
                             type="button"
                             :disabled="isClearingOnlineSubtitleCache"
                             @click="clearDownloadedSubtitles"
-                        >
+                            >
                             {{ isClearingOnlineSubtitleCache ? tr("Clearing...") : tr("Clear Cache") }}
                         </button>
                     </div>
@@ -601,7 +611,7 @@ onBeforeUnmount(() => {
                         v-for="item in displayedGroupItems(group)"
                         :key="item.label"
                         class="panel__row panel__row--card"
-                    >
+                        >
                         <div class="panel__card-text">
                             <div class="panel__card-title">
                                 {{ itemLabel(item) }}
@@ -622,9 +632,10 @@ onBeforeUnmount(() => {
                                                 class="panel__input panel__input--path"
                                                 :class="{ 'panel__input--invalid': item.validationMessage }"
                                                 type="text"
+                                                v-bind="literalInputAttributes"
                                                 :placeholder="itemPlaceholder(item)"
                                                 :aria-invalid="Boolean(item.validationMessage)"
-                                            />
+                                                />
                                         </template>
                                         <button
                                             class="panel__action panel__action--ghost panel__action--icon panel__path-action"
@@ -632,7 +643,7 @@ onBeforeUnmount(() => {
                                             :title="isFixedLogPathItem(item) ? tr('Open Folder') : itemBrowseTitle(item)"
                                             :aria-label="isFixedLogPathItem(item) ? tr('Open Folder') : itemBrowseTitle(item)"
                                             @click="browseForPath(item)"
-                                        >
+                                            >
                                             <svg
                                                 class="panel__action-icon panel__path-action-icon"
                                                 xmlns="http://www.w3.org/2000/svg"
@@ -642,10 +653,10 @@ onBeforeUnmount(() => {
                                                 stroke-width="2"
                                                 stroke-linecap="round"
                                                 stroke-linejoin="round"
-                                            >
+                                                >
                                                 <path
                                                     d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
-                                                ></path>
+                                                    ></path>
                                             </svg>
                                         </button>
                                     </div>
@@ -653,7 +664,7 @@ onBeforeUnmount(() => {
                                         v-if="item.validationMessage"
                                         class="panel__validation"
                                         role="status"
-                                    >
+                                        >
                                         <svg
                                             class="panel__validation-icon"
                                             xmlns="http://www.w3.org/2000/svg"
@@ -664,7 +675,7 @@ onBeforeUnmount(() => {
                                             stroke-linecap="round"
                                             stroke-linejoin="round"
                                             aria-hidden="true"
-                                        >
+                                            >
                                             <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
                                             <path d="M12 9v4" />
                                             <path d="M12 17h.01" />
@@ -680,14 +691,15 @@ onBeforeUnmount(() => {
                                         class="panel__input panel__input--path"
                                         :class="{ 'panel__input--invalid': item.validationMessage }"
                                         type="text"
+                                        v-bind="isSubtitleApiKey(item) ? literalInputAttributes : undefined"
                                         :placeholder="itemPlaceholder(item)"
                                         :aria-invalid="Boolean(item.validationMessage)"
-                                    />
+                                        />
                                     <p
                                         v-if="item.validationMessage"
                                         class="panel__validation"
                                         role="status"
-                                    >
+                                        >
                                         <svg
                                             class="panel__validation-icon"
                                             xmlns="http://www.w3.org/2000/svg"
@@ -698,7 +710,7 @@ onBeforeUnmount(() => {
                                             stroke-linecap="round"
                                             stroke-linejoin="round"
                                             aria-hidden="true"
-                                        >
+                                            >
                                             <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" />
                                             <path d="M12 9v4" />
                                             <path d="M12 17h.01" />
@@ -718,7 +730,7 @@ onBeforeUnmount(() => {
                                         :aria-label="itemLabel(item)"
                                         @change="onNumberSettingChange(item, $event)"
                                         @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
-                                    />
+                                        />
                                     <span class="panel__number-unit">{{ item.unit }}</span>
                                 </div>
                             </template>
@@ -734,11 +746,11 @@ onBeforeUnmount(() => {
                                         :style="{
                                             '--slider-value': `${
                                                 ((Number(item.value) - item.min) /
-                                                    (item.max - item.min)) *
+                                                 (item.max - item.min)) *
                                                 100
                                             }%`,
                                         }"
-                                    />
+                                        />
                                     <div class="panel__slider-value">
                                         {{ item.value }}{{ item.unit }}
                                     </div>
@@ -751,11 +763,11 @@ onBeforeUnmount(() => {
                                         type="checkbox"
                                         :checked="item.value === item.onValue"
                                         @change="
-                                            item.value = ($event.target as HTMLInputElement).checked
-                                                ? item.onValue
-                                                : item.offValue
+                                        item.value = ($event.target as HTMLInputElement).checked
+                                        ? item.onValue
+                                        : item.offValue
                                         "
-                                    />
+                                        />
                                     <span class="panel__toggle-track">
                                         <span class="panel__toggle-thumb"></span>
                                     </span>
@@ -766,25 +778,25 @@ onBeforeUnmount(() => {
                                     v-model="item.value"
                                     :options="itemOptions(item)"
                                     :aria-label="itemLabel(item)"
-                                />
+                                    />
                             </template>
                         </div>
                     </div>
                 </div>
                 <div
                     v-if="
-                        group.title === AUDIO_GROUP_TITLE &&
-                        (audioStatusText || audioOutputError)
+                    group.title === AUDIO_GROUP_TITLE &&
+                    (audioStatusText || audioOutputError)
                     "
                     class="panel__audio-status"
-                >
+                    >
                     <span>{{ tr(audioOutputError || audioStatusText) }}</span>
                     <button
                         v-if="shouldShowAudioRetry"
                         class="panel__action panel__action--ghost panel__action--compact"
                         type="button"
                         @click="retryAudioOutput"
-                    >
+                        >
                         {{ tr("Retry") }}
                     </button>
                 </div>
@@ -806,7 +818,7 @@ onBeforeUnmount(() => {
                                         class="panel__action panel__action--ghost panel__action--compact"
                                         type="button"
                                         @click="browseForCustomShaders"
-                                    >
+                                        >
                                         {{ tr("Add Shaders") }}
                                     </button>
                                     <button
@@ -814,7 +826,7 @@ onBeforeUnmount(() => {
                                         type="button"
                                         :disabled="!selectedShaderFiles.length"
                                         @click="clearShaders"
-                                    >
+                                        >
                                         {{ tr("Clear") }}
                                     </button>
                                 </div>
@@ -828,7 +840,7 @@ onBeforeUnmount(() => {
                                 <div
                                     v-if="!selectedShaderFiles.length"
                                     class="panel__shader-empty"
-                                >
+                                    >
                                     {{ tr("No shader files selected.") }}
                                 </div>
                                 <div v-else class="panel__shader-list">
@@ -844,27 +856,27 @@ onBeforeUnmount(() => {
                                         }"
                                         role="checkbox"
                                         :aria-checked="
-                                            getActiveShaderOrder(shaderPath) !== null
+                                        getActiveShaderOrder(shaderPath) !== null
                                         "
                                         :aria-disabled="
-                                            isShaderUnavailable(shaderPath)
+                                        isShaderUnavailable(shaderPath)
                                         "
                                         :tabindex="
-                                            isShaderUnavailable(shaderPath) ? -1 : 0
+                                        isShaderUnavailable(shaderPath) ? -1 : 0
                                         "
                                         :title="
-                                            isShaderUnavailable(shaderPath)
-                                                ? tr(`File not found: ${shaderPath}`)
-                                                : shaderPath
+                                        isShaderUnavailable(shaderPath)
+                                        ? tr(`File not found: ${shaderPath}`)
+                                        : shaderPath
                                         "
                                         @click="toggleShaderEnabled(shaderPath)"
                                         @keydown.enter.prevent="
-                                            toggleShaderEnabled(shaderPath)
+                                        toggleShaderEnabled(shaderPath)
                                         "
                                         @keydown.space.prevent="
-                                            toggleShaderEnabled(shaderPath)
+                                        toggleShaderEnabled(shaderPath)
                                         "
-                                    >
+                                        >
                                         <span
                                             v-if="multiShaderEnabled"
                                             class="panel__shader-select"
@@ -875,11 +887,11 @@ onBeforeUnmount(() => {
                                                     isShaderUnavailable(shaderPath),
                                             }"
                                             :title="
-                                                getActiveShaderOrder(shaderPath) !== null
-                                                    ? tr(`Shader order ${getActiveShaderOrder(shaderPath)}`)
-                                                    : tr('Select shader')
+                                            getActiveShaderOrder(shaderPath) !== null
+                                            ? tr(`Shader order ${getActiveShaderOrder(shaderPath)}`)
+                                            : tr('Select shader')
                                             "
-                                        >
+                                            >
                                             {{ getActiveShaderOrder(shaderPath) ?? "" }}
                                         </span>
                                         <span class="panel__shader-name">
@@ -888,7 +900,7 @@ onBeforeUnmount(() => {
                                         <span
                                             v-if="isShaderUnavailable(shaderPath)"
                                             class="panel__shader-missing"
-                                        >
+                                            >
                                             {{ tr("Missing") }}
                                         </span>
                                         <button
@@ -896,9 +908,9 @@ onBeforeUnmount(() => {
                                             type="button"
                                             :aria-label="tr('Remove shader')"
                                             @click.stop.prevent="
-                                                removeShaderFromList(shaderPath)
+                                            removeShaderFromList(shaderPath)
                                             "
-                                        >
+                                            >
                                             <svg
                                                 class="panel__shader-remove-icon"
                                                 viewBox="0 0 24 24"
@@ -906,7 +918,7 @@ onBeforeUnmount(() => {
                                                 stroke="currentColor"
                                                 stroke-width="2"
                                                 stroke-linecap="round"
-                                            >
+                                                >
                                                 <path d="M6 6l12 12M18 6l-12 12" />
                                             </svg>
                                         </button>
@@ -917,7 +929,7 @@ onBeforeUnmount(() => {
                                         <label
                                             v-if="shouldShowMultiShaderToggle"
                                             class="panel__shader-multi-toggle"
-                                        >
+                                            >
                                             <span class="panel__shader-multi-label">
                                                 {{ tr("Use Multiple Shader") }}
                                             </span>
@@ -927,11 +939,11 @@ onBeforeUnmount(() => {
                                                     type="checkbox"
                                                     :checked="multiShaderEnabled"
                                                     @change="
-                                                        setMultiShaderEnabled(
-                                                            ($event.target as HTMLInputElement).checked,
-                                                        )
+                                                    setMultiShaderEnabled(
+                                                        ($event.target as HTMLInputElement).checked,
+                                                    )
                                                     "
-                                                />
+                                                    />
                                                 <span class="panel__toggle-track">
                                                     <span class="panel__toggle-thumb"></span>
                                                 </span>
@@ -944,11 +956,11 @@ onBeforeUnmount(() => {
                                             class="panel__shader-mode-switch"
                                             type="button"
                                             @click="
-                                                setRenderingMode(
-                                                    isNormalRenderingMode ? 'animeMode' : 'normal',
-                                                )
+                                            setRenderingMode(
+                                                isNormalRenderingMode ? 'animeMode' : 'normal',
+                                            )
                                             "
-                                        >
+                                            >
                                             <span
                                                 class="panel__shader-mode-switch-item"
                                                 :class="{
@@ -958,7 +970,7 @@ onBeforeUnmount(() => {
                                                         isNormalRenderingMode &&
                                                         hasEnabledShaderInCurrentMode,
                                                 }"
-                                            >
+                                                >
                                                 {{ tr("General Mode") }}
                                             </span>
                                             <span
@@ -970,7 +982,7 @@ onBeforeUnmount(() => {
                                                         isAnimeModeRenderingMode &&
                                                         hasEnabledShaderInCurrentMode,
                                                 }"
-                                            >
+                                                >
                                                 {{ tr("Anime Mode") }}
                                             </span>
                                         </button>
@@ -980,19 +992,19 @@ onBeforeUnmount(() => {
                                         <div
                                             v-if="shouldShowShaderListCollapseToggle"
                                             class="panel__shader-list-actions"
-                                        >
+                                            >
                                             <button
                                                 class="panel__action panel__action--ghost panel__action--compact panel__shader-toggle"
                                                 type="button"
                                                 @click="
-                                                    isShaderListExpanded = !isShaderListExpanded
+                                                isShaderListExpanded = !isShaderListExpanded
                                                 "
-                                            >
+                                                >
                                                 <span>
                                                     {{
-                                                        isShaderListExpanded
-                                                            ? tr(`Collapse (${selectedShaderFiles.length})`)
-                                                            : tr(`Show all (${selectedShaderFiles.length})`)
+                                                    isShaderListExpanded
+                                                    ? tr(`Collapse (${selectedShaderFiles.length})`)
+                                                    : tr(`Show all (${selectedShaderFiles.length})`)
                                                     }}
                                                 </span>
                                                 <svg
@@ -1004,15 +1016,15 @@ onBeforeUnmount(() => {
                                                     stroke-linecap="round"
                                                     stroke-linejoin="round"
                                                     aria-hidden="true"
-                                                >
+                                                    >
                                                     <path
                                                         v-if="isShaderListExpanded"
                                                         d="M5 12l5-5 5 5"
-                                                    />
+                                                        />
                                                     <path
                                                         v-else
                                                         d="M5 8l5 5 5-5"
-                                                    />
+                                                        />
                                                 </svg>
                                             </button>
                                         </div>
@@ -1056,11 +1068,11 @@ onBeforeUnmount(() => {
                                 type="button"
                                 :disabled="isFactoryResetInProgress"
                                 @click="factoryReset"
-                            >
+                                >
                                 {{
-                                    isFactoryResetInProgress
-                                        ? tr("Resetting...")
-                                        : tr("Factory Reset")
+                                isFactoryResetInProgress
+                                ? tr("Resetting...")
+                                : tr("Factory Reset")
                                 }}
                             </button>
                         </div>

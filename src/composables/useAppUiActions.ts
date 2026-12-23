@@ -44,7 +44,7 @@ type UseAppUiActionsOptions = {
     playlist: Ref<PlaylistEntryRow[]>;
     hideAllMenus: () => void;
     schedulePointerRefresh: () => void;
-    onStopPlayback: () => Promise<void>;
+    onStopPlayback: () => Promise<boolean>;
     playPath: (path: string, preferredTitle?: string) => Promise<void>;
     playPreviousTrack: () => Promise<void>;
     playNextTrack: () => Promise<void>;
@@ -93,7 +93,7 @@ export const useAppUiActions = ({
     const onNavAction = async (panel: SideActionId) => {
         if (player.state.media.isFileLoaded) {
             closePlaylist();
-            await onStopPlayback();
+            if (!(await onStopPlayback())) return;
             if (["home", "history", "network"].includes(panel)) {
                 player.state.media.url = "";
                 player.state.media.title = "";

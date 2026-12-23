@@ -88,24 +88,24 @@ fn validate_mpv_ipc_option(name: &str, value: &str) -> Result<(), String> {
         "sub-font" => Ok(()),
         "sub-color" => Ok(()),
         "sub-font-size"
-        | "sub-pos"
-        | "secondary-sub-pos"
-        | "contrast"
-        | "saturation"
-        | "gamma"
-        | "hue"
-        | "audio-delay"
-        | "sub-delay"
-        | "secondary-sub-delay" => {
-            let parsed: f64 = value
-                .trim()
-                .parse()
-                .map_err(|_| format!("MPV option {name} requires a numeric value"))?;
-            if !parsed.is_finite() {
-                return Err(format!("MPV option {name} must be finite"));
+            | "sub-pos"
+            | "secondary-sub-pos"
+            | "contrast"
+            | "saturation"
+            | "gamma"
+            | "hue"
+            | "audio-delay"
+            | "sub-delay"
+            | "secondary-sub-delay" => {
+                let parsed: f64 = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("MPV option {name} requires a numeric value"))?;
+                if !parsed.is_finite() {
+                    return Err(format!("MPV option {name} must be finite"));
+                }
+                Ok(())
             }
-            Ok(())
-        }
         "sid" | "secondary-sid" => {
             let trimmed = value.trim();
             if matches!(trimmed, "no" | "auto") || trimmed.parse::<i64>().is_ok() {
@@ -138,9 +138,9 @@ fn is_safe_nira_audio_filter(filter: &str) -> bool {
     }
     let inner = &filter[PREFIX.len()..filter.len() - 1];
     !inner.is_empty()
-        && inner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b',' | b'.' | b'-' | b'_'))
+    && inner
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b':' | b',' | b'.' | b'-' | b'_'))
 }
 
 fn validate_mpv_ipc_command(args: &[&str]) -> Result<(), String> {
@@ -395,29 +395,29 @@ fn source_load_error_or_superseded(
     publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
     state
-        .playback_load_coordinator
-        .execute_if_current(generation, || {
-            if publish_preparation {
-                publish_source_load_state(
-                    app,
-                    state,
-                    false,
-                    Some(source_key.to_string()),
-                    Some(error.clone()),
-                );
-            }
-            Err(error)
-        })
-        .unwrap_or(Ok(None))
+    .playback_load_coordinator
+    .execute_if_current(generation, || {
+        if publish_preparation {
+            publish_source_load_state(
+                app,
+                state,
+                false,
+                Some(source_key.to_string()),
+                Some(error.clone()),
+            );
+        }
+        Err(error)
+    })
+    .unwrap_or(Ok(None))
 }
 
 const SKIP_INTRO_SECONDS_SETTING_LABEL: &str = "SKIP_INTRO_SECONDS";
 
 fn parse_skip_intro_seconds(value: Option<String>) -> f64 {
     value
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-        .unwrap_or(0.0)
+    .and_then(|value| value.parse::<f64>().ok())
+    .filter(|value| value.is_finite() && *value > 0.0)
+    .unwrap_or(0.0)
 }
 
 fn load_skip_intro_seconds(app: &tauri::AppHandle) -> f64 {
@@ -455,7 +455,7 @@ pub(crate) async fn prepare_playlist_source_operation(
     if client_id.is_empty() {
         return Err("playlist source clientId is required".to_string());
     }
-    let sources = normalize_playlist_sources(request.sources);
+    let sources = normalize_playlist_sources(request.sources, &state.direct_smb_sources)?;
     if sources.is_empty() {
         return Err("playlist source selection is empty".to_string());
     }
@@ -466,8 +466,8 @@ pub(crate) async fn prepare_playlist_source_operation(
     };
     let preferred_title = request.preferred_title.and_then(normalize_optional_title);
     let Some(prepared) = state.playback_load_coordinator.run_until_current(generation,
-        prepare_playlist_source_operation_data(&app, &state, sources, preferred_title),
-    ).await else {
+                                                                           prepare_playlist_source_operation_data(&app, &state, sources, preferred_title),
+                                                                          ).await else {
         return Ok(superseded_playlist_preparation());
     };
     let prepared = match prepared {
@@ -501,11 +501,11 @@ pub(crate) async fn prepare_playlist_source_operation(
             &app,
             &state,
             LoadPlaybackSourcePayload::new(playback_key, playback_title)
-                .with_request_id(client_id.to_string())
-                .with_resolution_error(resolution_error),
+            .with_request_id(client_id.to_string())
+            .with_resolution_error(resolution_error),
             generation,
         )
-        .await?;
+            .await?;
         return Ok(PreparePlaylistSourceOperationResultDto::Completed {
             result: PlaylistSourceContinuationResultDto {
                 playlist_id: None,
@@ -524,24 +524,24 @@ pub(crate) async fn prepare_playlist_source_operation(
     }
     let suggested_name = prepared_playlist.name.clone();
     state.playback_load_coordinator.execute_if_current(generation, || {
-    let operation_id = state.playlist_source_operations.begin(
-        client_id.to_string(),
-        generation,
-        prepared_playlist,
-        playback_key,
-        playback_title,
-    )?;
-    publish_source_load_state(&app, &state, false, None, None);
-    Ok(PreparePlaylistSourceOperationResultDto::ClientActionRequired {
-        action: PlaylistSourceClientActionDto {
-            operation_id,
-            suggested_name,
-            item_count,
-            source_label: Some(source_label),
-        },
-        is_live_playback,
-        playlist_entry_count,
-    })
+        let operation_id = state.playlist_source_operations.begin(
+            client_id.to_string(),
+            generation,
+            prepared_playlist,
+            playback_key,
+            playback_title,
+        )?;
+        publish_source_load_state(&app, &state, false, None, None);
+        Ok(PreparePlaylistSourceOperationResultDto::ClientActionRequired {
+            action: PlaylistSourceClientActionDto {
+                operation_id,
+                suggested_name,
+                item_count,
+                source_label: Some(source_label),
+            },
+            is_live_playback,
+            playlist_entry_count,
+        })
     }).unwrap_or_else(|| Ok(superseded_playlist_preparation()))
 }
 
@@ -600,44 +600,44 @@ pub(crate) async fn continue_playlist_source_operation(
         return Ok(result);
     }
     let playlist_id = state.playback_load_coordinator.execute_if_current(generation, || {
-    let playlist_id = if request.create_playlist {
-        if let Some(name) = request.playlist_name {
-            let name = name.trim();
-            if !name.is_empty() {
-                prepared_playlist.name = name.to_string();
+        let playlist_id = if request.create_playlist {
+            if let Some(name) = request.playlist_name {
+                let name = name.trim();
+                if !name.is_empty() {
+                    prepared_playlist.name = name.to_string();
+                }
             }
-        }
-        let playlist = state
-            .playlist_service
-            .import_prepared_playlist_as_playback(&app, prepared_playlist);
-        let playlist = match playlist {
-            Ok(playlist) => playlist,
-            Err(error) => {
-                state.playlist_source_operations.release(client_id, operation_id)?;
-                return Err(error);
-            }
-        };
-        let snapshot = match state.playlist_service.publish_snapshot(&app) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
+            let playlist = state
+                .playlist_service
+                .import_prepared_playlist_as_playback(&app, prepared_playlist);
+            let playlist = match playlist {
+                Ok(playlist) => playlist,
+                Err(error) => {
+                    state.playlist_source_operations.release(client_id, operation_id)?;
+                    return Err(error);
+                }
+            };
+            let snapshot = match state.playlist_service.publish_snapshot(&app) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    state.playlist_source_operations.complete(
+                        client_id.to_string(), operation_id.to_string(), Err(error.clone()),
+                    )?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = app.emit("playlist-snapshot", snapshot) {
+                let error = error.to_string();
                 state.playlist_source_operations.complete(
                     client_id.to_string(), operation_id.to_string(), Err(error.clone()),
                 )?;
                 return Err(error);
             }
+            Some(playlist.id)
+        } else {
+            None
         };
-        if let Err(error) = app.emit("playlist-snapshot", snapshot) {
-            let error = error.to_string();
-            state.playlist_source_operations.complete(
-                client_id.to_string(), operation_id.to_string(), Err(error.clone()),
-            )?;
-            return Err(error);
-        }
-        Some(playlist.id)
-    } else {
-        None
-    };
-    Ok(playlist_id)
+        Ok(playlist_id)
     });
     let playlist_id = match playlist_id {
         Some(result) => result?,
@@ -652,8 +652,8 @@ pub(crate) async fn continue_playlist_source_operation(
         &app,
         &state,
         LoadPlaybackSourcePayload::new(playback_key, playback_title)
-            .with_request_id(client_id.to_string())
-            .with_playlist_id(playlist_id.clone()),
+        .with_request_id(client_id.to_string())
+        .with_playlist_id(playlist_id.clone()),
         generation,
     ).await;
     let playback = match playback {
@@ -684,23 +684,29 @@ pub(crate) async fn continue_playlist_source_operation(
     Ok(result)
 }
 
-fn normalize_playlist_sources(sources: Vec<String>) -> Vec<String> {
+fn normalize_playlist_sources(
+    sources: Vec<String>,
+    direct_smb_sources: &crate::playback_source::direct_smb::DirectSmbSources,
+) -> Result<Vec<String>, String> {
     let mut unique = std::collections::HashSet::new();
-    sources
-        .into_iter()
-        .map(|source| source.trim().to_string())
-        .filter(|source| !source.is_empty() && unique.insert(source.clone()))
-        .collect()
+    let mut normalized = Vec::new();
+    for source in &sources {
+        let key = direct_smb_sources.protect_key(source.trim())?;
+        if !key.is_empty() && unique.insert(key.to_string()) {
+            normalized.push(key.into_owned());
+        }
+    }
+    Ok(normalized)
 }
 
 fn unique_prepared_entry_count(prepared_playlist: &crate::core::playlist_service::PreparedPlaylist) -> usize {
     prepared_playlist
-        .entries
-        .iter()
-        .map(|entry| entry.path.trim())
-        .filter(|path| !path.is_empty())
-        .collect::<std::collections::HashSet<_>>()
-        .len()
+    .entries
+    .iter()
+    .map(|entry| entry.path.trim())
+    .filter(|path| !path.is_empty())
+    .collect::<std::collections::HashSet<_>>()
+    .len()
 }
 
 async fn prepare_playlist_source_operation_data(
@@ -792,31 +798,31 @@ async fn prepare_playlist_source_operation_data(
     }
     let parse_app = app.clone();
     let parse_source = source.clone();
-    let parsed = match tokio::task::spawn_blocking(move || {
+    let mut parsed = match tokio::task::spawn_blocking(move || {
         parse_playlist_source_inner(&parse_app, &parse_source)
     })
-    .await
-    {
-        Ok(Ok(parsed)) => parsed,
-        Ok(Err(error)) => {
-            log::warn!("playlist source preparation fell back to original source: {error}");
-            return Ok(direct_playlist_source_playback(
-                source.clone(),
-                preferred_title,
-                None,
-                None,
-            ));
-        }
-        Err(error) => {
-            log::warn!("playlist source preparation task failed; falling back to original source: {error}");
-            return Ok(direct_playlist_source_playback(
-                source.clone(),
-                preferred_title,
-                None,
-                None,
-            ));
-        }
-    };
+        .await
+        {
+            Ok(Ok(parsed)) => parsed,
+            Ok(Err(error)) => {
+                log::warn!("playlist source preparation fell back to original source: {error}");
+                return Ok(direct_playlist_source_playback(
+                    source.clone(),
+                    preferred_title,
+                    None,
+                    None,
+                ));
+            }
+            Err(error) => {
+                log::warn!("playlist source preparation task failed; falling back to original source: {error}");
+                return Ok(direct_playlist_source_playback(
+                    source.clone(),
+                    preferred_title,
+                    None,
+                    None,
+                ));
+            }
+        };
     if parsed.metadata.has_hls_tags {
         return Ok(direct_playlist_source_playback(
             source.clone(),
@@ -824,6 +830,11 @@ async fn prepare_playlist_source_operation_data(
             Some(is_live_hls_playlist(&parsed.metadata)),
             None,
         ));
+    }
+    for entry in &mut parsed.entries {
+        if let std::borrow::Cow::Owned(key) = state.direct_smb_sources.protect_key(&entry.path)? {
+            entry.path = key;
+        }
     }
     let Some(first_entry) = parsed.entries.first() else {
         return Ok(direct_playlist_source_playback(
@@ -895,13 +906,13 @@ fn is_playlist_source(source: &str) -> bool {
 
 fn is_live_hls_playlist(metadata: &ParsedPlaylistMetadata) -> bool {
     !metadata.has_end_list
-        && !matches!(metadata.playlist_type.as_deref(), Some(value) if value.eq_ignore_ascii_case("VOD"))
+    && !matches!(metadata.playlist_type.as_deref(), Some(value) if value.eq_ignore_ascii_case("VOD"))
 }
 
 fn is_youtube_playlist_source(source: &str) -> bool {
     let Ok(url) = url::Url::parse(source.trim()) else { return false; };
     matches!(url.host_str(), Some("youtube.com" | "www.youtube.com" | "music.youtube.com"))
-        && (url.path() == "/playlist" || url.path().starts_with("/show/"))
+    && (url.path() == "/playlist" || url.path().starts_with("/show/"))
 }
 
 fn playlist_name_from_source(source: &str) -> Option<String> {
@@ -910,11 +921,11 @@ fn playlist_name_from_source(source: &str) -> Option<String> {
         .map(|url| url.path().to_string())
         .unwrap_or_else(|| source.to_string());
     Path::new(&path)
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
+    .file_stem()
+    .and_then(|name| name.to_str())
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(str::to_string)
 }
 
 fn next_default_playlist_name(state: &AppState, app: &tauri::AppHandle) -> Result<String, String> {
@@ -1030,10 +1041,13 @@ pub(crate) fn publish_source_load_cancelled(app: &tauri::AppHandle, cancelled: c
 pub(crate) async fn load_source(
     app: &tauri::AppHandle,
     state: &AppState,
-    payload: LoadPlaybackSourcePayload,
+    mut payload: LoadPlaybackSourcePayload,
 ) -> Result<LoadPlaybackSourceResult, String> {
     if payload.key_or_url.trim().is_empty() {
         return Err("playback source cannot be empty".to_string());
+    }
+    if let std::borrow::Cow::Owned(key) = state.direct_smb_sources.protect_key(&payload.key_or_url)? {
+        payload.key_or_url = key;
     }
     let Some(generation) = admit_source_load_request(app, state, &payload.key_or_url, payload.request_id.clone()).await else {
         return Ok(superseded_load_result());
@@ -1075,8 +1089,8 @@ pub(crate) async fn prepare_source_load(
     publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
     state.playback_load_coordinator.run_until_current(generation,
-        prepare_source_load_inner(app, state, payload, generation, publish_preparation),
-    ).await.unwrap_or(Ok(None))
+                                                      prepare_source_load_inner(app, state, payload, generation, publish_preparation),
+                                                     ).await.unwrap_or(Ok(None))
 }
 
 async fn prepare_source_load_inner(
@@ -1086,7 +1100,7 @@ async fn prepare_source_load_inner(
     generation: u64,
     publish_preparation: bool,
 ) -> Result<Option<PreparedSourceLoad>, String> {
-    let request_key = payload.key_or_url.trim().to_string();
+    let request_key = state.direct_smb_sources.protect_key(payload.key_or_url.trim())?.into_owned();
     let request_id = payload.request_id.clone();
     let preferred_title = payload.preferred_title.and_then(|t| {
         let trimmed = t.trim().to_string();
@@ -1146,15 +1160,15 @@ async fn prepare_source_load_inner(
             &source_key,
             skip_intro_seconds,
         ) {
-        Ok(position) => position,
-        Err(error) => {
-            log::warn!("failed to resolve playback resume position: {error}");
-            if skip_intro_seconds.is_finite() {
-                skip_intro_seconds.max(0.0)
-            } else {
-                0.0
+            Ok(position) => position,
+            Err(error) => {
+                log::warn!("failed to resolve playback resume position: {error}");
+                if skip_intro_seconds.is_finite() {
+                    skip_intro_seconds.max(0.0)
+                } else {
+                    0.0
+                }
             }
-        }
         },
     };
     let prepared = match crate::playback_source::load::prepare(&app, source, payload.resolution_error).await {
@@ -1500,9 +1514,9 @@ pub(crate) fn list_local_media_siblings(path: String) -> Result<Vec<String>, Str
     });
 
     Ok(files
-        .into_iter()
-        .map(|entry_path| entry_path.to_string_lossy().into_owned())
-        .collect())
+       .into_iter()
+       .map(|entry_path| entry_path.to_string_lossy().into_owned())
+       .collect())
 }
 
 #[tauri::command]
@@ -1545,13 +1559,13 @@ pub(crate) async fn resolve_youtube_playlist(
     Ok(ResolvedYoutubePlaylist {
         playlist_title: resolved.title,
         entries: resolved
-            .entries
-            .into_iter()
-            .map(|entry| ResolvedYoutubePlaylistEntry {
-                url: entry.url,
-                title: entry.title,
-            })
-            .collect(),
+        .entries
+        .into_iter()
+        .map(|entry| ResolvedYoutubePlaylistEntry {
+            url: entry.url,
+            title: entry.title,
+        })
+        .collect(),
     })
 }
 
@@ -1603,9 +1617,9 @@ fn is_absolute_local_path(candidate: &str) -> bool {
     }
     let bytes = candidate.as_bytes();
     bytes.len() >= 3
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-        && bytes[0].is_ascii_alphabetic()
+    && bytes[1] == b':'
+    && (bytes[2] == b'\\' || bytes[2] == b'/')
+    && bytes[0].is_ascii_alphabetic()
 }
 
 fn resolve_playlist_entry_path(base: &PlaylistBase<'_>, raw: &str) -> Option<String> {
@@ -1674,8 +1688,8 @@ fn parse_extinf_title(line: &str) -> Option<String> {
 
 fn parse_extinf_icon(line: &str, base: &PlaylistBase<'_>) -> Option<String> {
     parse_extinf_attribute(line, "tvg-logo")
-        .or_else(|| parse_extinf_attribute(line, "logo"))
-        .and_then(|raw| resolve_playlist_entry_path(base, &raw))
+    .or_else(|| parse_extinf_attribute(line, "logo"))
+    .and_then(|raw| resolve_playlist_entry_path(base, &raw))
 }
 
 fn parse_playlist_type(line: &str) -> Option<String> {
@@ -1771,10 +1785,10 @@ pub(crate) fn parse_playlist_source_inner(
             let client = crate::network::proxy::configure_blocking_client_builder(
                 app,
                 reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(20))
-                    .redirect(crate::network::tls::no_tls_downgrade_redirects()),
+                .timeout(Duration::from_secs(20))
+                .redirect(crate::network::tls::no_tls_downgrade_redirects()),
             )?
-            .build()
+                .build()
                 .map_err(|e| e.to_string())?;
             let response = client.get(url.clone()).send().map_err(|e| e.to_string())?;
             let status = response.status();

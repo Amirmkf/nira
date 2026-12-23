@@ -71,6 +71,9 @@ const renderer = createRenderer({
 const fixture = (options: {
   onPlaybackIntent?: () => Promise<void>;
   confirmation?: ReturnType<typeof deferred<{ shouldCreate: boolean; name: string }>>;
+  stopPlayback?: PlayerApi["stopPlayback"];
+  recordStop?: Parameters<typeof usePlaybackFlow>[0]["history"]["recordStop"];
+  restoreWindowAfterStop?: (isCurrent: () => boolean) => Promise<void>;
 } = {}) => {
   const loads: Array<{ key: string; requestId?: string } & ReturnType<typeof deferred<PlaylistSourceContinuationResultDto>>> = [];
   const preparations: Array<{ sources: string[]; clientId: string } & ReturnType<typeof deferred<PreparePlaylistSourceOperationResultDto>>> = [];
@@ -92,7 +95,7 @@ const fixture = (options: {
       loads.push(load);
       return load.promise;
     },
-    stopPlayback: async () => {},
+    stopPlayback: options.stopPlayback ?? (async () => {}),
     setLoopFile: async () => {},
   } as unknown as PlayerApi;
   const playlistSourceClient: PlaylistSourceClient = {
@@ -112,9 +115,10 @@ const fixture = (options: {
     flow = usePlaybackFlow({
       isMacOS: false, player, playlistSourceClient, loadingState: loading,
       tracks: { resetTracks: () => {} },
-      history: { updateTitle: () => {}, recordStop: async () => {} },
+      history: { updateTitle: () => {}, recordStop: options.recordStop ?? (async () => {}) },
       nowPlaying: { clearArtwork: () => {}, clearNowPlaying: () => {} },
       hideAllMenus: () => {}, isInfoOpen: ref(false), onPlaybackIntent: options.onPlaybackIntent,
+      restoreWindowAfterStop: options.restoreWindowAfterStop,
       requestPlaylistCreation: async () => {
         confirmationCount += 1;
         return options.confirmation
@@ -325,8 +329,8 @@ test("a single-entry playlist can fail on its previous entry before the RPC comp
     // Core loads the entry directly, so there is no sourceLoading snapshot for the playlist.
     f.flow.onSourceLoadState({ loading: true, loadingKey: sourceB, error: null });
     f.flow.onPlaybackLoadPrepared({ generation: 1,
-      playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
-    });
+                                    playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
+                                  });
     f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Current entry failed" });
     f.preparations[0].resolve({ type: "completed", result: result(sourceB), playlistEntryCount: 1 });
     await opening;
@@ -347,8 +351,8 @@ test("a fast canonical success records the entry and resume position before the 
     f.flow.onPlaybackLoadPrepared({ generation: 1, playbackKey: sourceB, resumePosition: 80, requestId: f.loads[0].requestId });
     assert.equal(f.flow.pendingResume.value, null, "the old request cannot bind an identical entry key");
     f.flow.onPlaybackLoadPrepared({ generation: 1,
-      playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
-    });
+                                    playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
+                                  });
     f.fileLoaded();
     assert.deepEqual(f.started, [{ url: sourceB, position: 15 }]);
     assert.equal(f.loading.isLoading.value, false);
@@ -370,8 +374,8 @@ test("canonical recovery before the RPC completes does not replay an earlier err
     const opening = f.flow.openSelectedPaths(["/media/single-entry.m3u"]);
     await settle();
     f.flow.onPlaybackLoadPrepared({ generation: 1,
-      playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
-    });
+                                    playbackKey: sourceB, resumePosition: 15, requestId: f.preparations[0].clientId,
+                                  });
     f.flow.onSourceLoadState({ loading: false, loadingKey: sourceB, error: "Temporary entry failure" });
     f.flow.onSourceLoadState({ loading: false, loadingKey: null, error: null });
     f.fileLoaded();
@@ -416,8 +420,8 @@ test("external Core playback supersedes a local confirmation and records its act
       await selected;
       assert.equal(f.continuations.length, 0);
       f.flow.onPlaybackLoadPrepared({ generation: 1,
-        playbackKey: sourceB, resumePosition: 50, requestId: previousRequestId,
-      });
+                                      playbackKey: sourceB, resumePosition: 50, requestId: previousRequestId,
+                                    });
       assert.equal(f.player.state.media.url, sourceA);
       assert.equal(f.flow.pendingResume.value, null);
       assert.equal(f.loading.loadError.value, "");
@@ -436,8 +440,8 @@ test("an external Core task cannot be replaced by a late local RPC result", asyn
     f.loads[0].resolve(result(sourceB));
     await opening;
     f.flow.onPlaybackLoadPrepared({ generation: 1,
-      playbackKey: sourceB, resumePosition: 0, requestId: f.loads[0].requestId,
-    });
+                                    playbackKey: sourceB, resumePosition: 0, requestId: f.loads[0].requestId,
+                                  });
     assert.equal(f.player.state.media.url, sourceA);
     assert.deepEqual(f.started, [{ url: sourceA, position: 35 }]);
     assert.equal(f.flow.pendingResume.value, null);
@@ -460,6 +464,115 @@ test("editing or stopping playback invalidates pending command results", async (
       assert.equal(f.player.state.media.url, stop ? sourceA : sourceB);
     } finally { f.dispose(); }
   }
+});
+
+test("window restoration and stop finish before a delayed history write that fails", async (t) => {
+  const history = deferred<void>();
+  const restore = deferred<void>();
+  const warn = t.mock.method(console, "warn", () => {});
+  const f = fixture({
+    recordStop: () => history.promise,
+    restoreWindowAfterStop: (isCurrent) => {
+      assert.equal(isCurrent(), true);
+      return restore.promise;
+    },
+  });
+  try {
+    f.player.state.media.url = sourceA;
+    f.player.state.media.isFileLoaded = true;
+    let stopped: boolean | undefined;
+    const stopping = f.flow.onStopPlayback().then((result) => { stopped = result; });
+    await settle();
+    assert.equal(f.player.state.media.isFileLoaded, true, "the window is still being restored");
+    assert.equal(stopped, undefined);
+
+    restore.resolve();
+    await settle();
+    assert.equal(stopped, true, "history persistence must not delay the stop");
+    assert.equal(f.player.state.media.isFileLoaded, false);
+
+    history.reject(new Error("History write failed"));
+    await stopping;
+    await settle();
+    assert.equal(warn.mock.callCount(), 1);
+  } finally {
+    restore.resolve();
+    history.resolve();
+    f.dispose();
+  }
+});
+
+test("a newer playback skips window restoration if the native stop is still pending", async () => {
+  const nativeStop = deferred<void>();
+  let restorations = 0;
+  const f = fixture({
+    stopPlayback: () => nativeStop.promise,
+    restoreWindowAfterStop: async () => { restorations += 1; },
+  });
+  try {
+    f.player.state.media.url = sourceA;
+    f.player.state.media.isFileLoaded = true;
+    const stopping = f.flow.onStopPlayback();
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    nativeStop.resolve();
+    assert.equal(await stopping, false);
+    assert.equal(restorations, 0);
+    assert.equal(f.player.state.media.url, sourceB);
+    assert.equal(f.loading.loadingUrl.value, sourceB);
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+  } finally { f.dispose(); }
+});
+
+test("a newer playback invalidates window restoration already in progress", async () => {
+  const restore = deferred<void>();
+  let restored = false;
+  const f = fixture({
+    restoreWindowAfterStop: async (isCurrent) => {
+      assert.equal(isCurrent(), true);
+      await restore.promise;
+      restored = isCurrent();
+    },
+  });
+  try {
+    f.player.state.media.url = sourceA;
+    f.player.state.media.isFileLoaded = true;
+    const stopping = f.flow.onStopPlayback();
+    await settle();
+    const opening = f.flow.playPath(sourceB);
+    await settle();
+    const identity = { generation: 1, playbackKey: sourceB };
+    f.flow.onPlaybackLoadPrepared({ ...identity, resumePosition: 0, requestId: f.loads[0].requestId });
+    assert.equal(f.fileLoaded(identity), true);
+    restore.resolve();
+
+    assert.equal(await stopping, false);
+    assert.equal(restored, false);
+    assert.equal(f.player.state.media.isFileLoaded, true);
+    assert.equal(f.player.state.media.url, sourceB);
+    f.loads[0].resolve(result(sourceB));
+    await opening;
+  } finally { f.dispose(); }
+});
+
+test("a native stop failure leaves media and window state active", async () => {
+  const error = new Error("Native stop failed");
+  let historyWrites = 0;
+  let restorations = 0;
+  const f = fixture({
+    stopPlayback: async () => { throw error; },
+    recordStop: async () => { historyWrites += 1; },
+    restoreWindowAfterStop: async () => { restorations += 1; },
+  });
+  try {
+    f.player.state.media.url = sourceA;
+    f.player.state.media.isFileLoaded = true;
+    await assert.rejects(f.flow.onStopPlayback(), error);
+    assert.equal(historyWrites, 0);
+    assert.equal(restorations, 0);
+    assert.equal(f.player.state.media.isFileLoaded, true);
+  } finally { f.dispose(); }
 });
 
 test("all manually entered sources are submitted before playback errors are classified", async () => {

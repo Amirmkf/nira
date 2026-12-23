@@ -1,6 +1,6 @@
 use log::{info, warn};
 
-use crate::media_gateway::ProgressiveRemuxFormat;
+use crate::media_gateway::{HttpSourceOptions, ProgressiveRemuxFormat};
 use crate::ytdlp::ResolvedCastStreams;
 use crate::playback_source::resolve::ResolvedPlaybackSourceResult;
 use super::CastMediaDescriptor;
@@ -16,11 +16,10 @@ pub(crate) enum CastMediaSource {
     },
     Http {
         url: String,
-        basic_auth: Option<(String, String)>,
+        options: HttpSourceOptions,
     },
     Smb {
-        url: String,
-        basic_auth: Option<(String, String)>,
+        open_url: String,
     },
     /// The experimental HLS/CMAF transport, retained for receivers which explicitly support it.
     HlsCmafStream {
@@ -70,34 +69,25 @@ impl CastMediaSource {
                     Some(crate::media_gateway::infer_media_mime(&path).to_string()),
                 )
             }
-            Self::Http { url, basic_auth } => {
-                if let Some((username, password)) = basic_auth {
-                    crate::media_gateway::register_basic_auth(&url, &username, &password);
-                }
-                (
-                    crate::media_gateway::create_cast_http_media_url(
-                        app,
-                        cast_session_id,
-                        receiver_ip,
-                        &url,
-                    )?,
-                    infer_http_mime(&url),
-                )
-            }
-            Self::Smb { url, basic_auth } => {
-                if let Some((username, password)) = basic_auth {
-                    crate::media_gateway::register_basic_auth(&url, &username, &password);
-                }
-                (
-                    crate::media_gateway::create_cast_smb_media_url(
-                        app,
-                        cast_session_id,
-                        receiver_ip,
-                        &url,
-                    )?,
-                    None,
-                )
-            }
+            Self::Http { url, options } => (
+                crate::media_gateway::create_cast_http_media_url(
+                    app,
+                    cast_session_id,
+                    receiver_ip,
+                    &url,
+                    options,
+                )?,
+                infer_http_mime(&url),
+            ),
+            Self::Smb { open_url } => (
+                crate::media_gateway::create_cast_smb_media_url(
+                    app,
+                    cast_session_id,
+                    receiver_ip,
+                    &open_url,
+                )?,
+                None,
+            ),
             Self::HlsCmafStream {
                 video_url,
                 audio_url,
@@ -164,8 +154,11 @@ pub(crate) async fn resolve(
     let media_source = from_resolved(app, source)?;
     let CastMediaSource::Http {
         url,
-        basic_auth: None,
-        ..
+        options: HttpSourceOptions {
+            basic_auth: None,
+            tls_certificate: None,
+            ..
+        },
     } = &media_source else {
         return Ok(media_source);
     };
@@ -203,20 +196,17 @@ fn needs_ytdlp_resolution(url: &str) -> bool {
         "flac", "wav", "ogg", "opus",
     ];
     !direct_extensions
-        .iter()
-        .any(|ext| path.ends_with(&format!(".{ext}")))
+    .iter()
+    .any(|ext| path.ends_with(&format!(".{ext}")))
 }
 
 fn cast_source_from_streams(resolved: ResolvedCastStreams) -> CastMediaSource {
     match resolved {
         ResolvedCastStreams::Single { url, headers } => {
-            if !headers.is_empty() {
-                crate::media_gateway::register_headers(&url, &headers);
-            }
             info!("casting: serving a single muxed yt-dlp stream");
             CastMediaSource::Http {
                 url,
-                basic_auth: None,
+                options: HttpSourceOptions { headers, ..HttpSourceOptions::default() },
             }
         }
         ResolvedCastStreams::VideoAudio {
@@ -255,7 +245,7 @@ fn from_resolved(
     match source {
         ResolvedPlaybackSourceResult::Local { file_path, .. } => classify_direct_source(&file_path),
         ResolvedPlaybackSourceResult::Dlna { resource_url, .. } => classify_direct_source(&resource_url),
-        ResolvedPlaybackSourceResult::DirectSmb { resource_url, .. } => classify_direct_source(&resource_url),
+        ResolvedPlaybackSourceResult::DirectSmb { open_url, .. } => Ok(CastMediaSource::Smb { open_url }),
         ResolvedPlaybackSourceResult::Webdav {
             connection_id,
             file_path,
@@ -281,15 +271,21 @@ fn resolve_network_source(
         Some(protocol),
         file_path,
     )?;
-    crate::media_gateway::register_tls_certificate(
-        &url,
-        connection.tls_certificate_der.as_deref(),
-    );
-    let basic_auth = (!connection.username.trim().is_empty())
-        .then(|| (connection.username.trim().to_string(), connection.password));
     match protocol {
-        "webdav" => Ok(CastMediaSource::Http { url, basic_auth }),
-        "smb" => Ok(CastMediaSource::Smb { url, basic_auth }),
+        "webdav" => {
+            let username = connection.username.trim();
+            Ok(CastMediaSource::Http {
+                url,
+                options: HttpSourceOptions {
+                    basic_auth: (!username.is_empty()).then(|| (username.to_owned(), connection.password)),
+                    tls_certificate: connection.tls_certificate_der,
+                    ..HttpSourceOptions::default()
+                },
+            })
+        }
+        "smb" => Ok(CastMediaSource::Smb {
+            open_url: crate::network::protocols::smb::playback_open_url(&connection, &url)?,
+        }),
         _ => Err(format!("unsupported cast network protocol: {protocol}")),
     }
 }
@@ -310,11 +306,10 @@ fn classify_direct_source(value: &str) -> Result<CastMediaSource, String> {
         return match url.scheme() {
             "http" | "https" => Ok(CastMediaSource::Http {
                 url: url.to_string(),
-                basic_auth: None,
+                options: HttpSourceOptions::default(),
             }),
             "smb" => Ok(CastMediaSource::Smb {
-                url: url.to_string(),
-                basic_auth: None,
+                open_url: crate::network::protocols::smb::direct_open_url(trimmed, &url),
             }),
             "file" => local_file_source(
                 url.to_file_path().map_err(|_| "invalid local file URL".to_string())?,
@@ -330,9 +325,9 @@ fn classify_direct_source(value: &str) -> Result<CastMediaSource, String> {
 fn is_windows_drive_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
+    && bytes[0].is_ascii_alphabetic()
+    && bytes[1] == b':'
+    && matches!(bytes[2], b'\\' | b'/')
 }
 
 fn local_file_source(path: PathBuf) -> Result<CastMediaSource, String> {
@@ -351,7 +346,7 @@ fn is_local_hls_path(path: &Path) -> bool {
 
 fn local_hls_not_supported_error() -> String {
     "local HLS casting is unavailable until restricted child-resource authorization is implemented"
-        .to_string()
+    .to_string()
 }
 
 fn infer_http_mime(url: &str) -> Option<String> {
@@ -376,7 +371,7 @@ mod tests {
             "Browser cookies could not be read. Check Browser Cookies in Settings, then try again.",
         );
         assert!(cast_resolution_error("yt-dlp is not configured for webpage casting")
-            .contains("Settings > Video Download Tool (yt-dlp)"));
+                .contains("Settings > Video Download Tool (yt-dlp)"));
         assert_eq!(
             cast_resolution_error("yt-dlp did not return a castable stream"),
             "Unable to extract playable media from this page. Check access to the page and try again.",
@@ -391,17 +386,49 @@ mod tests {
         ));
         assert!(matches!(
             classify_direct_source("https://media.example.test/video.mp4").unwrap(),
-            CastMediaSource::Http { basic_auth: None, .. }
+            CastMediaSource::Http { options, .. }
+            if options.basic_auth.is_none() && options.tls_certificate.is_none() && options.headers.is_empty()
         ));
         assert!(matches!(
             classify_direct_source("smb://nas.example.test/media/video.mkv").unwrap(),
-            CastMediaSource::Smb { basic_auth: None, .. }
+            CastMediaSource::Smb { .. }
         ));
         let error = match classify_direct_source("/Movies/playlist.m3u8") {
             Err(error) => error,
             Ok(_) => panic!("local HLS must not be cast before child-resource authorization exists"),
         };
         assert!(error.contains("restricted child-resource authorization"));
+    }
+
+    #[test]
+    fn direct_smb_cast_keeps_its_own_url_credentials() {
+        for (url, expected) in [
+            (
+                "smb://WORKGROUP;fixture:secret@nas.test/share/file.mkv",
+                "smb://WORKGROUP;fixture:secret@nas.test/share/file.mkv",
+            ),
+            (
+                "smb://fixture:@nas.test/share/file.mkv",
+                "smb://fixture:@nas.test/share/file.mkv",
+            ),
+            (
+                "SMB://DO%3BMAIN;fix@ture:pa;ss@%25@nas.test/share/folder/../file.mkv",
+                "smb://DO%3BMAIN;fix%40ture:pa%3Bss%40%25@nas.test/share/file.mkv",
+            ),
+            (
+                "smb://fixture:raw%percent=value@nas.test/share/file.mkv",
+                "smb://fixture:raw%25percent%3Dvalue@nas.test/share/file.mkv",
+            ),
+            (
+                "smb://team%3Bfixture@nas.test/share/file.mkv",
+                "smb://team%3Bfixture@nas.test/share/file.mkv",
+            ),
+        ] {
+            assert!(matches!(
+                classify_direct_source(url).unwrap(),
+                CastMediaSource::Smb { open_url } if open_url == expected
+            ));
+        }
     }
 
     #[test]

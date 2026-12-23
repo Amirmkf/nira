@@ -39,16 +39,16 @@ const normalizePersistedWindowState = (
     const height = normalizeDimension(candidate.height);
     const x =
         typeof candidate.x === "number" && Number.isFinite(candidate.x)
-            ? Math.round(candidate.x)
-            : undefined;
+        ? Math.round(candidate.x)
+        : undefined;
     const y =
         typeof candidate.y === "number" && Number.isFinite(candidate.y)
-            ? Math.round(candidate.y)
-            : undefined;
+        ? Math.round(candidate.y)
+        : undefined;
     const isMaximized =
         typeof candidate.isMaximized === "boolean"
-            ? candidate.isMaximized
-            : undefined;
+        ? candidate.isMaximized
+        : undefined;
     if (
         width === undefined &&
         height === undefined &&
@@ -110,12 +110,12 @@ export const useManualWindowStatePersistence = ({
             );
             nextState.x =
                 typeof outerPosition?.x === "number"
-                    ? Math.round(outerPosition.x)
-                    : undefined;
+                ? Math.round(outerPosition.x)
+                : undefined;
             nextState.y =
                 typeof outerPosition?.y === "number"
-                    ? Math.round(outerPosition.y)
-                    : undefined;
+                ? Math.round(outerPosition.y)
+                : undefined;
         }
 
         await saveUiState({
@@ -123,34 +123,34 @@ export const useManualWindowStatePersistence = ({
         });
     };
 
-    const restorePersistedManualWindow = async () => {
+    const restorePersistedManualWindow = async (isCurrent = () => true) => {
         const currentWindow = getTauriCurrentWindow();
         if (!currentWindow) return;
         const stored = await loadUiState<StoredWindowUiState>();
         const persisted = normalizePersistedWindowState(stored?.windowState);
-        if (!persisted) return;
+        if (!persisted || !isCurrent()) return;
 
         const isFullscreen = await currentWindow.isFullscreen().catch(() => false);
-        if (isFullscreen) return;
+        if (isFullscreen || !isCurrent()) return;
 
         const isMaximized = await currentWindow.isMaximized().catch(() => false);
-        if (isMaximized && !persisted.isMaximized) {
+        if (isMaximized && !persisted.isMaximized && isCurrent()) {
             await currentWindow.unmaximize().catch(() => {});
         }
 
-        if (persisted.width !== undefined && persisted.height !== undefined) {
+        if (persisted.width !== undefined && persisted.height !== undefined && isCurrent()) {
             await currentWindow.setSize(
                 new LogicalSize(persisted.width, persisted.height),
             );
         }
 
-        if (persisted.x !== undefined && persisted.y !== undefined) {
+        if (persisted.x !== undefined && persisted.y !== undefined && isCurrent()) {
             await currentWindow.setPosition(
                 new PhysicalPosition(persisted.x, persisted.y),
             );
         }
 
-        if (persisted.isMaximized) {
+        if (persisted.isMaximized && isCurrent()) {
             await currentWindow.maximize().catch(() => {});
         }
     };

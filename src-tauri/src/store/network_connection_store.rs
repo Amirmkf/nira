@@ -1,6 +1,6 @@
-use crate::store::{json_io, storage_paths};
+use crate::store::{json_io, media_db, storage_paths};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 const CONNECTIONS_FILE_NAME: &str = "network_connections.json";
@@ -8,9 +8,9 @@ static CONNECTIONS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn lock_connections() -> Result<MutexGuard<'static, ()>, String> {
     CONNECTIONS_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .map_err(|error| error.to_string())
+    .get_or_init(|| Mutex::new(()))
+    .lock()
+    .map_err(|error| error.to_string())
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -22,14 +22,37 @@ pub struct NetworkConnectionRecord {
     pub base_url: String,
     pub username: String,
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_use_explicit_credentials: Option<bool>,
     pub default_path: String,
     #[serde(default)]
     pub tls_certificate_der: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_order: Option<i64>,
 }
 
 fn connections_file_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let data_dir = storage_paths::app_data_dir(app)?;
     Ok(data_dir.join(CONNECTIONS_FILE_NAME))
+}
+
+fn read_connections(path: &Path) -> Result<Vec<NetworkConnectionRecord>, String> {
+    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(path)?;
+    // The store appended legacy connections in order of creation.
+    for (index, connection) in connections.iter_mut().enumerate() {
+        connection.added_order.get_or_insert(index as i64);
+    }
+    Ok(connections)
+}
+
+fn next_added_order(connections: &[NetworkConnectionRecord], now: i64) -> Result<i64, String> {
+    let latest_order = connections.iter().filter_map(|connection| connection.added_order).max();
+    match latest_order {
+        Some(order) if order >= now => order
+            .checked_add(1)
+            .ok_or_else(|| "Network connection order is exhausted".to_string()),
+        _ => Ok(now),
+    }
 }
 
 fn has_control_chars(value: &str) -> bool {
@@ -39,8 +62,8 @@ fn has_control_chars(value: &str) -> bool {
 fn is_disallowed_connection_host(host: &str) -> bool {
     let normalized = host.trim_end_matches('.');
     normalized.is_empty()
-        || normalized == "169.254.169.254"
-        || normalized.eq_ignore_ascii_case("metadata.google.internal")
+    || normalized == "169.254.169.254"
+    || normalized.eq_ignore_ascii_case("metadata.google.internal")
 }
 
 fn normalize_connection(
@@ -81,6 +104,11 @@ fn normalize_connection(
 
     let is_dlna = protocol == "http-dlna" || protocol == "dlna";
     let is_http_based = is_dlna || protocol == "webdav";
+    let is_smb = crate::network::service::protocol_from_str(&protocol)
+        == Some(crate::network::service::BrowseProtocol::Smb);
+    let smb_use_explicit_credentials = connection
+        .smb_use_explicit_credentials
+        .filter(|enabled| is_smb && *enabled);
     // Keep the stored URL parseable so browsing, playback and the connection list all agree,
     // even when the user typed `host:port/path` without a scheme.
     let base_url = if is_http_based {
@@ -128,13 +156,15 @@ fn normalize_connection(
         base_url,
         username: connection.username.trim().to_string(),
         password: connection.password.clone(),
+        smb_use_explicit_credentials,
         default_path,
         tls_certificate_der: connection
-            .tls_certificate_der
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string),
+        .tls_certificate_der
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string),
+        added_order: connection.added_order,
     })
 }
 
@@ -143,7 +173,7 @@ pub fn list_network_connections(
 ) -> Result<Vec<NetworkConnectionRecord>, String> {
     let _guard = lock_connections()?;
     let path = connections_file_path(app)?;
-    json_io::read_json_or_default(&path)
+    read_connections(&path)
 }
 
 pub fn save_network_connection(
@@ -155,14 +185,27 @@ pub fn save_network_connection(
     let mut normalized = normalize_connection(&connection)?;
     // The certificate is managed by the TLS probe, never by a frontend copy of the record.
     normalized.tls_certificate_der = None;
-    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
+    let mut connections = read_connections(&path)?;
 
     if let Some(index) = connections.iter().position(|item| item.id == normalized.id) {
-        if normalized.base_url == connections[index].base_url {
-            normalized.tls_certificate_der = connections[index].tls_certificate_der.clone();
+        let previous = &connections[index];
+        normalized.added_order = previous.added_order;
+        if normalized.base_url == previous.base_url {
+            normalized.tls_certificate_der = previous.tls_certificate_der.clone();
+        }
+        if previous.smb_use_explicit_credentials == Some(true)
+            && normalized.smb_use_explicit_credentials.is_none()
+            && crate::network::service::protocol_from_str(&normalized.protocol)
+            == Some(crate::network::service::BrowseProtocol::Smb)
+        {
+            // Older clients can update the connection without sending this SMB preference.
+            normalized.smb_use_explicit_credentials = Some(true);
         }
         connections[index] = normalized;
     } else {
+        if normalized.added_order.is_none() {
+            normalized.added_order = Some(next_added_order(&connections, media_db::now_millis())?);
+        }
         connections.push(normalized);
     }
 
@@ -178,7 +221,7 @@ pub(crate) fn save_tls_certificate(
 ) -> Result<(), String> {
     let _guard = lock_connections()?;
     let path = connections_file_path(app)?;
-    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
+    let mut connections = read_connections(&path)?;
     let connection = connections
         .iter_mut()
         .find(|connection| connection.id == connection_id)
@@ -204,7 +247,7 @@ pub fn delete_network_connection(
 ) -> Result<Vec<NetworkConnectionRecord>, String> {
     let _guard = lock_connections()?;
     let path = connections_file_path(app)?;
-    let mut connections: Vec<NetworkConnectionRecord> = json_io::read_json_or_default(&path)?;
+    let mut connections = read_connections(&path)?;
     connections.retain(|item| item.id != connection_id);
     json_io::write_json(&path, &connections)?;
     Ok(connections)
@@ -229,7 +272,7 @@ pub fn clear_network_connections(app: &tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_connection, NetworkConnectionRecord};
+    use super::{next_added_order, normalize_connection, NetworkConnectionRecord};
 
     fn record(protocol: &str, base_url: &str) -> NetworkConnectionRecord {
         NetworkConnectionRecord {
@@ -239,9 +282,29 @@ mod tests {
             base_url: base_url.to_string(),
             username: String::new(),
             password: String::new(),
+            smb_use_explicit_credentials: None,
             default_path: "/".to_string(),
             tls_certificate_der: None,
+            added_order: None,
         }
+    }
+
+    #[test]
+    fn new_connections_get_a_later_order_when_the_clock_stalls_or_moves_back() {
+        let mut newest = record("webdav", "http://nas/first");
+        newest.added_order = Some(100);
+        let mut older = record("webdav", "http://nas/older");
+        older.added_order = Some(99);
+        let mut connections = vec![newest, older];
+
+        let mut added = record("webdav", "http://nas/next");
+        added.added_order = Some(next_added_order(&connections, 100).unwrap());
+        assert_eq!(added.added_order, Some(101));
+        connections.push(added);
+
+        assert_eq!(next_added_order(&connections, 90).unwrap(), 102);
+        assert_eq!(next_added_order(&connections, 110).unwrap(), 110);
+        assert_eq!(next_added_order(&[], 100).unwrap(), 100);
     }
 
     #[test]
@@ -268,5 +331,30 @@ mod tests {
         assert!(normalize_connection(&record("webdav", "smb://nas/media")).is_err());
         assert!(normalize_connection(&record("webdav", "http://169.254.169.254/latest/meta-data")).is_err());
         assert!(normalize_connection(&record("webdav", "http://nas/dav\nHeader: evil")).is_err());
+    }
+
+    #[test]
+    fn saves_explicit_smb_credential_preference_without_altering_legacy_url() {
+        let mut smb = record("samba", "smb://fixture:legacy@nas/media/subdir");
+        let legacy = serde_json::to_value(&smb).unwrap();
+        assert!(legacy.get("smbUseExplicitCredentials").is_none());
+        assert_eq!(
+            serde_json::from_value::<NetworkConnectionRecord>(legacy)
+            .unwrap()
+            .smb_use_explicit_credentials,
+            None,
+        );
+
+        smb.smb_use_explicit_credentials = Some(true);
+        let normalized = normalize_connection(&smb).unwrap();
+        assert_eq!(normalized.base_url, smb.base_url);
+        let saved = serde_json::to_value(&normalized).unwrap();
+        assert_eq!(saved["smbUseExplicitCredentials"], serde_json::json!(true));
+        assert_eq!(
+            serde_json::from_value::<NetworkConnectionRecord>(saved)
+            .unwrap()
+            .smb_use_explicit_credentials,
+            Some(true),
+        );
     }
 }

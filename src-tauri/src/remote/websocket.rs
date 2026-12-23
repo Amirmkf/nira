@@ -99,8 +99,8 @@ async fn handle_websocket(
             state: initial_state,
         },
     )
-    .await
-    .is_err()
+        .await
+        .is_err()
     {
         return;
     }
@@ -218,8 +218,10 @@ async fn handle_websocket_text(
                         base_url: request.base_url,
                         username: request.username,
                         password: request.password,
+                        smb_use_explicit_credentials: request.smb_use_explicit_credentials,
                         default_path: request.default_path,
                         tls_certificate_der: None,
+                        added_order: None,
                     };
                     match crate::store::network_connection_store::save_network_connection(&state.app_handle, connection) {
                         Ok(connections) => WebSocketServerMessage::NetworkConnections { id, connections: connections.into_iter().map(|item| NetworkConnectionSummaryDto { id: item.id, label: item.label, protocol: item.protocol }).collect() },
@@ -255,7 +257,7 @@ async fn handle_websocket_text(
                 Ok::<_, String>(PlaylistEntriesPageDto {
                     playlist_id: page.playlist_id,
                     playlist_revision: u64::try_from(page.playlist_revision)
-                        .map_err(|_| "invalid negative playlist revision".to_string())?,
+                    .map_err(|_| "invalid negative playlist revision".to_string())?,
                     total: page.total,
                     offset: page.offset,
                     entries: page.entries.into_iter().map(|entry| PlaylistEntryDto {
@@ -362,17 +364,17 @@ async fn handle_websocket_text(
                     &app_state,
                     envelope,
                 )
-                .await
-                {
-                    Ok(result) => WebSocketServerMessage::CommandResult { result },
-                    Err(error) => WebSocketServerMessage::Error { id, error },
-                }
+                    .await
+                    {
+                        Ok(result) => WebSocketServerMessage::CommandResult { result },
+                        Err(error) => WebSocketServerMessage::Error { id, error },
+                    }
             } else {
                 let app_state: tauri::State<'_, AppState> = state.app_handle.state();
                 let is_seek = matches!(
                     &envelope.command,
                     crate::protocol::PlaybackCommandDto::SeekAbsolute { .. }
-                        | crate::protocol::PlaybackCommandDto::SeekRelative { .. }
+                    | crate::protocol::PlaybackCommandDto::SeekRelative { .. }
                 );
                 if is_seek {
                     if let Err(error) = state.app_handle.emit("remote-seek-started", ()) {
@@ -403,14 +405,14 @@ async fn handle_websocket_text(
                         &app_state,
                         envelope,
                     )
-                    .await
-                    {
-                        Ok(result) => WebSocketServerMessage::CommandResult { result },
-                        Err(error) => WebSocketServerMessage::Error {
-                            id: command_id,
-                            error,
-                        },
-                    }
+                        .await
+                        {
+                            Ok(result) => WebSocketServerMessage::CommandResult { result },
+                            Err(error) => WebSocketServerMessage::Error {
+                                id: command_id,
+                                error,
+                            },
+                        }
                 }
                 Err(error) => WebSocketServerMessage::Error {
                     id,
@@ -508,10 +510,10 @@ fn navigation_action_to_envelope(
     };
     Ok(CommandEnvelopeDto {
         command_id: id
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
         client_id: client_id.to_string(),
         playback_session_id: None,
         command,
@@ -524,9 +526,9 @@ async fn send_ws_json(
 ) -> Result<(), String> {
     let text = serde_json::to_string(message).map_err(|error| error.to_string())?;
     sender
-        .send(Message::Text(text.into()))
-        .await
-        .map_err(|error| error.to_string())
+    .send(Message::Text(text.into()))
+    .await
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -541,7 +543,7 @@ mod tests {
             Some("request-42"),
             "legacy-connection-7",
         )
-        .expect("legacy navigation should map to a command envelope");
+            .expect("legacy navigation should map to a command envelope");
 
         assert_eq!(envelope.command_id, "request-42");
         assert_eq!(envelope.client_id, "legacy-connection-7");
@@ -553,7 +555,7 @@ mod tests {
         let message = serde_json::to_value(WebSocketServerMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
         })
-        .expect("hello message should serialize");
+            .expect("hello message should serialize");
 
         assert_eq!(message["type"], "hello");
         assert_eq!(message["protocol_version"], PROTOCOL_VERSION);
@@ -563,30 +565,56 @@ mod tests {
     fn save_network_connection_message_accepts_camel_case_fields() {
         let message = serde_json::from_str::<WebSocketClientMessage>(
             r#"{
-                "type":"saveNetworkConnection",
-                "id":"request-1",
-                "request":{
-                    "id":"webdav-1",
-                    "label":"NAS",
-                    "protocol":"webdav",
-                    "baseUrl":"http://nas.local/dav",
-                    "username":"media",
-                    "password":"secret",
-                    "defaultPath":"/Movies"
-                }
+            "type":"saveNetworkConnection",
+            "id":"request-1",
+            "request":{
+            "id":"webdav-1",
+            "label":"NAS",
+            "protocol":"webdav",
+            "baseUrl":"http://nas.local/dav",
+            "username":"media",
+            "password":"secret",
+            "defaultPath":"/Movies"
+            }
             }"#,
         )
-        .expect("save network connection message should deserialize");
+            .expect("save network connection message should deserialize");
 
         match message {
             WebSocketClientMessage::SaveNetworkConnection { id, request } => {
                 assert_eq!(id.as_deref(), Some("request-1"));
                 assert_eq!(request.id, "webdav-1");
                 assert_eq!(request.base_url, "http://nas.local/dav");
+                assert_eq!(request.smb_use_explicit_credentials, None);
                 assert_eq!(request.default_path, "/Movies");
             }
             _ => panic!("unexpected websocket message"),
         }
+    }
+
+    #[test]
+    fn save_network_connection_message_can_mark_smb_credentials_explicit() {
+        let message = serde_json::from_value::<WebSocketClientMessage>(serde_json::json!({
+            "type": "saveNetworkConnection",
+            "request": {
+                "id": "smb-1",
+                "label": "NAS",
+                "protocol": "smb",
+                "baseUrl": "smb://fixture:legacy@nas.test/share/",
+                "username": "",
+                "password": "",
+                "smbUseExplicitCredentials": true,
+                "defaultPath": "/"
+            }
+        }))
+            .expect("explicit SMB save should deserialize");
+
+        let WebSocketClientMessage::SaveNetworkConnection { request, .. } = message else {
+            panic!("unexpected websocket message");
+        };
+        assert_eq!(request.smb_use_explicit_credentials, Some(true));
+        assert!(request.username.is_empty());
+        assert!(request.password.is_empty());
     }
 
     #[test]

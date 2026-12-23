@@ -68,7 +68,7 @@
 ### 1. High-Fidelity Video, HDR & Disc Playback
 
 - **HDR & Dolby Vision** rendering on macOS and Windows *(Dolby Vision is not currently supported on Linux).*
-- **Blu-ray & DVD ISO Support**: Open or drop a local `.iso` image and Nira automatically detects the disc type and launches the longest title.
+- **Blu-ray & DVD ISO Support**: Open or drop a local `.iso` image, or stream an `.iso` directly over **SMB** or **WebDAV**, and Nira automatically detects the disc type and launches the longest title.
 - **Custom GLSL Shaders**: Configure single or stacked `.glsl` shader chains across **General Mode** and **Anime Mode**, with per-playback toggles and live color adjustments (brightness, contrast, saturation, gamma, hue) plus non-distorting zoom and aspect-ratio crop presets.
 - **Custom `mpv.conf`**: Load an external `mpv.conf` file directly from **Settings → Playback**.
 

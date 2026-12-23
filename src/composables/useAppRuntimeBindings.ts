@@ -117,7 +117,11 @@ export const useAppRuntimeBindings = ({
                 isInfoOpen.value = false;
                 nowPlaying.clearNowPlaying();
                 ui.stopInactivityTimer();
-                void setWindowControlsVisible(true);
+                if (ui.showControls.value) {
+                    void setWindowControlsVisible(true);
+                } else {
+                    ui.showControls.value = true;
+                }
                 nowPlaying.clearStatusOverlay();
             }
             schedulePointerRefresh();

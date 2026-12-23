@@ -71,6 +71,7 @@ type UsePlaybackFlowOptions = {
     isInfoOpen: Ref<boolean>;
     loadingState?: PlaybackLoadingState;
     onPlaybackIntent?: () => void | Promise<void>;
+    restoreWindowAfterStop?: (isCurrentStop: () => boolean) => Promise<void>;
     requestPlaylistCreation?: (request: {
         defaultName: string;
         itemCount: number;
@@ -121,7 +122,7 @@ const parsePlaybackPreferences = (
 
     const playbackTitleModeValue = normalizePlaybackTitleMode(
         getValue(PLAYBACK_TITLE_SETTING_LABEL) ??
-            getValue(ALLOW_URL_INPUT_DURING_PLAYBACK_SETTING_LABEL),
+        getValue(ALLOW_URL_INPUT_DURING_PLAYBACK_SETTING_LABEL),
     );
     const compactModeValue = getValue(ENABLE_COMPACT_MODE_SETTING_LABEL) ?? "On";
     const wallpaperModeValue = getValue(WALLPAPER_MODE_SETTING_LABEL) ?? "Disable";
@@ -147,6 +148,7 @@ export const usePlaybackFlow = ({
     isInfoOpen,
     loadingState,
     onPlaybackIntent,
+    restoreWindowAfterStop,
     requestPlaylistCreation,
     onPlaylistCreated,
 }: UsePlaybackFlowOptions) => {
@@ -277,7 +279,7 @@ export const usePlaybackFlow = ({
                     .filter((entry): entry is readonly [string, string] => !!entry[1])
                     .map(([name, queryValue]) =>
                         `${name}=${encodeURIComponent(queryValue)}`,
-                    )
+                        )
                     .join("&");
                 if (identity) return `${baseKey}?${identity}`;
             }
@@ -304,8 +306,8 @@ export const usePlaybackFlow = ({
         const extensionMatch = fileNameFromUrl.match(/(\.[a-z0-9]{1,8})$/i);
         const normalizedWithExtension =
             !/\.[a-z0-9]{1,8}$/i.test(normalizedPreferredTitle) && extensionMatch
-                ? `${normalizedPreferredTitle}${extensionMatch[1]}`
-                : normalizedPreferredTitle;
+            ? `${normalizedPreferredTitle}${extensionMatch[1]}`
+            : normalizedPreferredTitle;
         preferredTitleByUrl.set(url, normalizedWithExtension);
         const key = resourceKeyFromUrl(url);
         if (key) preferredTitleByResourceKey.set(key, normalizedWithExtension);
@@ -795,8 +797,8 @@ export const usePlaybackFlow = ({
         if (preferred) return preferred;
         const preferredByKey =
             preferredTitleByResourceKey
-                .get(resourceKeyFromUrl(currentUrl))
-                ?.trim() || "";
+            .get(resourceKeyFromUrl(currentUrl))
+            ?.trim() || "";
         if (preferredByKey) return preferredByKey;
         return incomingTitle.trim();
     };
@@ -806,6 +808,7 @@ export const usePlaybackFlow = ({
         const { currentTime, duration } = player.state.playback;
         rememberCancelledSources(url, currentLoadGeneration);
         const stopRequestId = ++loadRequestId;
+        const isCurrentStop = () => stopRequestId === loadRequestId;
         pendingLoadRequest = null;
         currentLoadContextId = null;
         currentLoadGeneration = null;
@@ -819,11 +822,20 @@ export const usePlaybackFlow = ({
         finishLoading();
         nowPlaying.clearNowPlaying();
         await player.stopPlayback();
-        const saveHistory = history.recordStop(url, currentTime, duration, title, isLivePlayback);
-        if (stopRequestId !== loadRequestId) {
-            await saveHistory;
-            return;
+        void history.recordStop(url, currentTime, duration, title, isLivePlayback).catch((error) => {
+            console.warn("Failed to save playback history on stop", error);
+        });
+        if (!isCurrentStop()) return false;
+
+        if (restoreWindowAfterStop) {
+            try {
+                await restoreWindowAfterStop(isCurrentStop);
+            } catch (error) {
+                console.warn("Failed to restore window after playback", error);
+            }
+            if (!isCurrentStop()) return false;
         }
+
         hideHistory.value = false;
         player.state.media.isFileLoaded = false;
         player.state.media.isLivePlayback = false;
@@ -839,7 +851,7 @@ export const usePlaybackFlow = ({
         tracks.resetTracks();
         hideAllMenus();
         isInfoOpen.value = false;
-        await saveHistory;
+        return true;
     };
 
     const onRetryFailedLoad = async () => {

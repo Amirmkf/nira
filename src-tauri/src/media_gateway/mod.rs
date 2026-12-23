@@ -1,21 +1,30 @@
 mod backends;
+mod disc_image;
 mod lease;
+mod local_file_delivery;
 mod registry;
 
+#[cfg(test)]
+#[path = "tests/local_cast.rs"]
+mod local_cast_tests;
+
 use lease::{CastMediaLease, CastMediaLeaseRegistry, ResourceRegistration};
+use local_file_delivery::{mp4_payload_bounds, LocalFileDelivery, LocalFileGet};
 pub(crate) use backends::ProgressiveRemuxFormat;
+pub(crate) use disc_image::probe_network_disc_image;
 use registry::MediaSourceRegistry;
 
 use log::{debug, info, warn};
+use percent_encoding::percent_decode_str;
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_ENCODING,
-    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, RANGE, USER_AGENT,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_RANGE, LOCATION, RANGE, USER_AGENT,
 };
 use reqwest::blocking::{Client as BlockingClient, Response as BlockingResponse};
 use futures_util::future::BoxFuture;
 use futures_util::stream::{self, Stream, StreamExt};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use reqwest::{Client, Method, Response, StatusCode};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
@@ -35,9 +44,10 @@ const MAX_REQUEST_HEADER_BYTES: usize = 128 * 1024;
 const MAX_UPSTREAM_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_HLS_PLAYLIST_BYTES: usize = 10 * 1024 * 1024;
 const FETCH_REMOTE_MAX_RETRIES: usize = 2;
+const MAX_HTTP_REDIRECTS: usize = 10;
 const FETCH_REMOTE_RETRY_DELAY: Duration = Duration::from_millis(500);
 const UPSTREAM_RETRY_AFTER_MAX_DELAY: Duration = Duration::from_secs(30);
-const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const UPSTREAM_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const PARALLEL_RANGE_MIN_BYTES: u64 = 16 * 1024 * 1024;
 const PARALLEL_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const PARALLEL_RANGE_CONNECTIONS: usize = 3;
@@ -55,23 +65,27 @@ const CAST_MEDIA_LEASE_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 type BasicAuth = (String, String);
 pub(crate) type ProxyHeaders = Vec<(String, String)>;
 
+#[derive(Default)]
+pub(crate) struct HttpSourceOptions {
+    pub(crate) basic_auth: Option<BasicAuth>,
+    pub(crate) tls_certificate: Option<String>,
+    pub(crate) headers: ProxyHeaders,
+}
+
 /// A direct, seekable byte source for FFmpeg custom AVIO inputs.  It deliberately bypasses the
 /// loopback HTTP listener while retaining the gateway's request policy (proxy, headers, retries
 /// and Range requests).
 #[derive(Clone)]
 pub(crate) struct FfmpegAvioInput {
-    remote_url: String,
-    headers: ProxyHeaders,
+    upstream: Arc<HttpUpstream>,
     available_at: Option<i64>,
     app_handle: AppHandle,
     download_speed_meter: DownloadSpeedMeterHandle,
 }
 
 pub(crate) struct FfmpegByteStream {
-    remote_url: String,
-    headers: ProxyHeaders,
+    upstream: Arc<HttpUpstream>,
     available_at: Option<i64>,
-    basic_auth: Option<BasicAuth>,
     client: BlockingClient,
     response: Option<BlockingResponse>,
     position: u64,
@@ -86,10 +100,8 @@ pub(crate) struct FfmpegByteStream {
 
 #[derive(Clone)]
 struct FfmpegRangeRequest {
-    remote_url: String,
-    headers: ProxyHeaders,
+    upstream: Arc<HttpUpstream>,
     available_at: Option<i64>,
-    basic_auth: Option<BasicAuth>,
     client: BlockingClient,
     cancelled: Arc<AtomicBool>,
     version: Option<RangeVersion>,
@@ -118,11 +130,7 @@ struct ParallelRangeChunk {
 }
 
 static LOOPBACK_MEDIA_BASE_URL: OnceLock<String> = OnceLock::new();
-static MEDIA_SOURCE_BASIC_AUTH: OnceLock<Mutex<HashMap<String, BasicAuth>>> = OnceLock::new();
-static MEDIA_SOURCE_TLS_CERTIFICATES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static MEDIA_GATEWAY_PINNED_CLIENTS: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
-static MEDIA_SOURCE_HEADERS: OnceLock<Mutex<HashMap<String, ProxyHeaders>>> = OnceLock::new();
-static MEDIA_SOURCE_AVAILABLE_AT: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+static MEDIA_GATEWAY_PINNED_CLIENT: Mutex<Option<(String, Client)>> = Mutex::new(None);
 static MEDIA_GATEWAY_CLIENT: OnceLock<Mutex<Option<CachedClient>>> = OnceLock::new();
 static MEDIA_GATEWAY_PARALLEL_RANGE_ENABLED: AtomicBool = AtomicBool::new(false);
 static MEDIA_SOURCE_REGISTRY: OnceLock<Mutex<MediaSourceRegistry>> =
@@ -198,8 +206,8 @@ impl DownloadSpeedMeter {
         let starts_new_burst = self.last_download_at.is_none()
             || self.last_download_at.is_some_and(|last_download_at| {
                 started_at
-                    .checked_duration_since(last_download_at)
-                    .is_some_and(|idle| idle > DOWNLOAD_SPEED_STALE_AFTER)
+                .checked_duration_since(last_download_at)
+                .is_some_and(|idle| idle > DOWNLOAD_SPEED_STALE_AFTER)
             });
         if starts_new_burst {
             self.samples.clear();
@@ -215,7 +223,7 @@ impl DownloadSpeedMeter {
         });
         self.last_download_at = Some(
             self.last_download_at
-                .map_or(finished_at, |last_download_at| last_download_at.max(finished_at)),
+            .map_or(finished_at, |last_download_at| last_download_at.max(finished_at)),
         );
     }
 
@@ -266,9 +274,9 @@ impl DownloadSpeedMeter {
             .is_some_and(|sample| {
                 cutoff.is_some_and(|cutoff| sample.finished_at < cutoff)
             })
-        {
-            self.samples.pop_front();
-        }
+            {
+                self.samples.pop_front();
+            }
     }
 }
 
@@ -413,8 +421,8 @@ impl RangeVersion {
             || !value.starts_with(b"\"")
             || !value.ends_with(b"\"")
             || value[1..value.len() - 1]
-                .iter()
-                .any(|&byte| byte <= b' ' || byte == b'"' || byte == 0x7f)
+            .iter()
+            .any(|&byte| byte <= b' ' || byte == b'"' || byte == 0x7f)
         {
             return None;
         }
@@ -446,7 +454,13 @@ pub(crate) trait MediaSourceBackend: Send + Sync {
 
     fn origin(&self) -> &str;
 
+    fn matches_loopback_smb_source(&self, _origin: &str, _open_url: &str) -> bool {
+        false
+    }
+
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle;
+
+    fn local_file_tail_delivery(&self) -> Option<u64> { None }
 
     fn shutdown(&self) {}
 
@@ -465,42 +479,100 @@ struct CastMediaEndpoint {
     lease_token: String,
 }
 
+pub(crate) struct HttpUpstream {
+    url: Url,
+    basic_auth: Option<BasicAuth>,
+    tls_certificate: Option<String>,
+    headers: ProxyHeaders,
+    credential_scope: Option<uuid::Uuid>,
+}
+
+impl HttpUpstream {
+    pub(crate) fn new(url: Url, options: HttpSourceOptions) -> Self {
+        let basic_auth = options.basic_auth.or_else(|| url_basic_auth(&url));
+        let tls_certificate = options.tls_certificate
+            .filter(|certificate| url.scheme() == "https" && !certificate.trim().is_empty());
+        let headers = normalize_headers(&options.headers);
+        let has_credentials = basic_auth.is_some()
+            || tls_certificate.is_some()
+            || headers.iter().any(|(name, _)| is_private_header(name));
+        Self {
+            url,
+            basic_auth,
+            tls_certificate,
+            headers,
+            credential_scope: has_credentials.then(uuid::Uuid::new_v4),
+        }
+    }
+
+    fn request_headers(&self, forward_credentials: bool) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        for (name, value) in &self.headers {
+            if !forward_credentials && is_private_header(name) {
+                continue;
+            }
+            if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+                headers.append(name, value);
+            }
+        }
+        if !headers.contains_key(USER_AGENT) {
+            headers.insert(USER_AGENT, HeaderValue::from_static(HTTP_USER_AGENT));
+        }
+        headers
+    }
+
+    fn hls_child(&self, playlist_url: &Url, child_url: Url) -> Self {
+        let playlist_origin = playlist_url.origin();
+        // A redirect can change the base URL without transferring its source's credentials.
+        let same_origin = child_url.origin() == playlist_origin
+            && self.url.origin() == playlist_origin;
+        let basic_auth = url_basic_auth(&child_url)
+            .or_else(|| self.basic_auth.clone().filter(|_| same_origin));
+        let headers = self.headers
+            .iter()
+            .filter(|(name, _)| same_origin || !is_private_header(name))
+            .cloned()
+            .collect();
+        Self {
+            url: child_url,
+            basic_auth,
+            tls_certificate: if same_origin { self.tls_certificate.clone() } else { None },
+            headers,
+            credential_scope: self.credential_scope.filter(|_| same_origin),
+        }
+    }
+
+    fn hls_resource_key(&self) -> String {
+        // The same URL may be referenced from several credential scopes within one cast lease.
+        match self.credential_scope {
+            Some(scope) => format!("hls:{scope}:{}", self.url),
+            None => format!("hls::{}", self.url),
+        }
+    }
+}
+
 struct HttpMediaSourceBackend {
-    url: String,
+    upstream: HttpUpstream,
+    available_at: Option<i64>,
     download_speed_meter: DownloadSpeedMeterHandle,
     cast_endpoint: Option<CastMediaEndpoint>,
 }
 
 impl HttpMediaSourceBackend {
-    fn new(url: String) -> Self {
-        Self::with_download_speed_meter(url, Arc::new(Mutex::new(DownloadSpeedMeter::default())))
-    }
-
-    fn with_download_speed_meter(url: String, download_speed_meter: DownloadSpeedMeterHandle) -> Self {
+    fn new(url: Url, options: HttpSourceOptions) -> Self {
         Self {
-            url,
-            download_speed_meter,
+            upstream: HttpUpstream::new(url, options),
+            available_at: None,
+            download_speed_meter: new_download_speed_meter(),
             cast_endpoint: None,
         }
     }
 
-    fn for_cast(url: String, cast_endpoint: CastMediaEndpoint) -> Self {
-        Self::for_cast_with_download_speed_meter(
-            url,
-            cast_endpoint,
-            Arc::new(Mutex::new(DownloadSpeedMeter::default())),
-        )
-    }
-
-    fn for_cast_with_download_speed_meter(
-        url: String,
-        cast_endpoint: CastMediaEndpoint,
-        download_speed_meter: DownloadSpeedMeterHandle,
-    ) -> Self {
+    fn for_cast(url: Url, cast_endpoint: CastMediaEndpoint, options: HttpSourceOptions) -> Self {
         Self {
-            url,
-            download_speed_meter,
             cast_endpoint: Some(cast_endpoint),
+            ..Self::new(url, options)
         }
     }
 }
@@ -511,7 +583,7 @@ impl MediaSourceBackend for HttpMediaSourceBackend {
     }
 
     fn origin(&self) -> &str {
-        &self.url
+        self.upstream.url.as_str()
     }
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle {
@@ -525,22 +597,7 @@ impl MediaSourceBackend for HttpMediaSourceBackend {
         method: &'a str,
         range: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            let app_handle = app_handle
-                .ok_or_else(|| "HTTP media sources require an application handle".to_string())?;
-            let download_speed_recorder =
-                DownloadSpeedRecorder::new(self.download_speed_meter.clone());
-            handle_http_stream_source(
-                app_handle,
-                stream,
-                method,
-                &self.url,
-                range,
-                &download_speed_recorder,
-                self.cast_endpoint.as_ref(),
-            )
-            .await
-        })
+        Box::pin(handle_http_stream_source(app_handle, stream, method, range, self))
     }
 }
 
@@ -578,7 +635,7 @@ impl HlsCmafMediaSourceBackend {
             None,
             None,
         )
-        .await?;
+            .await?;
         if method != "HEAD" {
             stream.write_all(&body).await.map_err(|error| error.to_string())?;
         }
@@ -587,10 +644,10 @@ impl HlsCmafMediaSourceBackend {
 
     fn rewrite_playlist(&self, playlist: &str) -> Result<String, String> {
         playlist
-            .lines()
-            .map(|line| self.rewrite_playlist_line(line))
-            .collect::<Result<Vec<_>, _>>()
-            .map(|lines| lines.join("\n"))
+        .lines()
+        .map(|line| self.rewrite_playlist_line(line))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|lines| lines.join("\n"))
     }
 
     fn rewrite_playlist_line(&self, line: &str) -> Result<String, String> {
@@ -704,6 +761,7 @@ struct LocalFileMediaSourceBackend {
     origin_label: String,
     file_size: u64,
     download_speed_meter: DownloadSpeedMeterHandle,
+    delivery: LocalFileDelivery,
 }
 
 impl LocalFileMediaSourceBackend {
@@ -724,6 +782,7 @@ impl LocalFileMediaSourceBackend {
             origin_label,
             file_size: metadata.len(),
             download_speed_meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
+            delivery: LocalFileDelivery::default(),
         })
     }
 
@@ -741,6 +800,7 @@ impl LocalFileMediaSourceBackend {
         stream: &mut TcpStream,
         method: &str,
         range: Option<&str>,
+        mut delivery: Option<LocalFileGet<'_>>,
     ) -> Result<(), String> {
         self.validate_file_state()?;
         let (status, reason, start, content_length, content_range) = match range {
@@ -763,7 +823,7 @@ impl LocalFileMediaSourceBackend {
                         Some(&format!("bytes */{}", self.file_size)),
                         Some("bytes"),
                     )
-                    .await?;
+                        .await?;
                     return Ok(());
                 }
             },
@@ -777,7 +837,7 @@ impl LocalFileMediaSourceBackend {
             content_range.as_deref(),
             Some("bytes"),
         )
-        .await?;
+            .await?;
         if method == "HEAD" || content_length == 0 {
             return Ok(());
         }
@@ -788,8 +848,8 @@ impl LocalFileMediaSourceBackend {
             file.seek(SeekFrom::Start(start)).map_err(|error| error.to_string())?;
             Ok(file)
         })
-        .await
-        .map_err(|error| format!("local file open task failed: {error}"))??;
+            .await
+            .map_err(|error| format!("local file open task failed: {error}"))??;
         let mut remaining = content_length;
         let recorder = DownloadSpeedRecorder::new(self.download_speed_meter.clone());
         while remaining > 0 {
@@ -801,8 +861,8 @@ impl LocalFileMediaSourceBackend {
                 bytes.truncate(read);
                 Ok((file, bytes))
             })
-            .await
-            .map_err(|error| format!("local file read task failed: {error}"))??;
+                .await
+                .map_err(|error| format!("local file read task failed: {error}"))??;
             file = next_file;
             if bytes.is_empty() {
                 return Err("cast local media file was truncated during streaming".to_string());
@@ -810,6 +870,20 @@ impl LocalFileMediaSourceBackend {
             recorder.record_transfer(bytes.len(), read_started_at, Instant::now());
             stream.write_all(&bytes).await.map_err(|error| error.to_string())?;
             remaining = remaining.saturating_sub(bytes.len() as u64);
+        }
+        if let Some(delivery) = delivery.as_mut() {
+            let file_size = self.file_size;
+            if start + content_length == file_size
+                && self.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("mp4"))
+            {
+                let covered_payload = tauri::async_runtime::spawn_blocking(move || {
+                    file.metadata().is_ok_and(|metadata| metadata.len() == file_size)
+                    && mp4_payload_bounds(&mut file, file_size).is_some_and(|payload| start <= payload.start)
+                }).await.unwrap_or(false);
+                if covered_payload {
+                    delivery.mark_tail_complete();
+                }
+            }
         }
         Ok(())
     }
@@ -822,6 +896,8 @@ impl MediaSourceBackend for LocalFileMediaSourceBackend {
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle { &self.download_speed_meter }
 
+    fn local_file_tail_delivery(&self) -> Option<u64> { self.delivery.completed_tail() }
+
     fn handle<'a>(
         &'a self,
         _app_handle: Option<&'a AppHandle>,
@@ -829,7 +905,8 @@ impl MediaSourceBackend for LocalFileMediaSourceBackend {
         method: &'a str,
         range: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.handle_local_file(stream, method, range).await })
+        let delivery = (method == "GET").then(|| self.delivery.begin_get());
+        Box::pin(self.handle_local_file(stream, method, range, delivery))
     }
 }
 
@@ -851,17 +928,19 @@ pub(crate) fn infer_media_mime(path: &Path) -> &'static str {
 }
 
 struct SmbMediaSourceBackend {
-    url: String,
+    origin: String,
     open_url: String,
+    allow_loopback_reuse: bool,
     file: Arc<Mutex<Option<crate::network::protocols::smb::SmbPlaybackFile>>>,
     download_speed_meter: DownloadSpeedMeterHandle,
 }
 
 impl SmbMediaSourceBackend {
-    fn new(url: String, open_url: String) -> Self {
+    fn new(origin: String, open_url: String, allow_loopback_reuse: bool) -> Self {
         Self {
-            url,
+            origin,
             open_url,
+            allow_loopback_reuse,
             file: Arc::new(Mutex::new(None)),
             download_speed_meter: Arc::new(Mutex::new(DownloadSpeedMeter::default())),
         }
@@ -919,7 +998,7 @@ impl SmbMediaSourceBackend {
             Err(first_error) => {
                 warn!(
                     "media gateway: SMB persistent read failed, reconnecting url={} offset={} length={} error={first_error}",
-                    redact_url(&self.url),
+                    redact_url(&self.origin),
                     offset,
                     length
                 );
@@ -956,7 +1035,7 @@ impl SmbMediaSourceBackend {
             Err(first_error) => {
                 warn!(
                     "media gateway: SMB pipeline read failed, reconnecting url={} error={first_error}",
-                    redact_url(&self.url),
+                    redact_url(&self.origin),
                 );
                 self.clear_playback_file();
                 self.read_pipeline_once(requests).await
@@ -988,7 +1067,7 @@ impl SmbMediaSourceBackend {
         method: &str,
         range: Option<&str>,
     ) -> Result<(), String> {
-        handle_smb_stream_source(self, stream, method, &self.url, range).await
+        handle_smb_stream_source(self, stream, method, &self.origin, range).await
     }
 }
 
@@ -998,7 +1077,11 @@ impl MediaSourceBackend for SmbMediaSourceBackend {
     }
 
     fn origin(&self) -> &str {
-        &self.url
+        &self.origin
+    }
+
+    fn matches_loopback_smb_source(&self, origin: &str, open_url: &str) -> bool {
+        self.allow_loopback_reuse && self.origin == origin && self.open_url == open_url
     }
 
     fn download_speed_meter(&self) -> &DownloadSpeedMeterHandle {
@@ -1040,49 +1123,11 @@ fn initialize_parallel_range_setting(app_handle: &AppHandle) {
         app_handle,
         PARALLEL_RANGE_SETTING_LABEL,
     )
-    .ok()
-    .flatten()
-    .map(|value| !value.eq_ignore_ascii_case("off"))
-    .unwrap_or(false);
+        .ok()
+        .flatten()
+        .map(|value| !value.eq_ignore_ascii_case("off"))
+        .unwrap_or(false);
     set_parallel_range_enabled(enabled);
-}
-
-pub(crate) fn register_basic_auth(playback_url: &str, username: &str, password: &str) {
-    let username = username.trim();
-    if username.is_empty() {
-        return;
-    }
-    if let Ok(mut auth_map) = MEDIA_SOURCE_BASIC_AUTH
-        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-        .lock()
-    {
-        auth_map.insert(
-            playback_url.to_string(),
-            (username.to_string(), password.to_string()),
-        );
-    }
-}
-
-pub(crate) fn register_tls_certificate(playback_url: &str, certificate_der: Option<&str>) {
-    let Some(certificate_der) = certificate_der
-        .map(str::trim)
-        .filter(|certificate_der| !certificate_der.is_empty())
-    else {
-        return;
-    };
-    if let Ok(mut certificates) = MEDIA_SOURCE_TLS_CERTIFICATES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        certificates.insert(playback_url.to_string(), certificate_der.to_string());
-    }
-}
-
-fn lookup_tls_certificate(url: &str) -> Option<String> {
-    MEDIA_SOURCE_TLS_CERTIFICATES
-        .get()
-        .and_then(|certificates| certificates.lock().ok())
-        .and_then(|certificates| certificates.get(url).cloned())
 }
 
 pub(crate) fn create_loopback_media_url_with_headers(
@@ -1090,33 +1135,12 @@ pub(crate) fn create_loopback_media_url_with_headers(
     headers: &[(String, String)],
     available_at: Option<i64>,
 ) -> Option<String> {
-    if !is_http_url(url) {
-        return None;
-    }
-    register_headers(url, headers);
-    register_source_available_at(url, available_at);
-    let proxied = create_loopback_media_url_for_http(url)?;
+    let options = HttpSourceOptions { headers: headers.to_vec(), ..Default::default() };
+    let mut backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options);
+    backend.available_at = available_at;
+    let proxied = create_loopback_media_url_for_source(Arc::new(backend))?;
     info!("media gateway: rewrote yt-dlp stream url={}", redact_url(url));
     Some(proxied)
-}
-
-pub(crate) fn register_source_available_at(url: &str, available_at: Option<i64>) {
-    let Some(available_at) = available_at else {
-        return;
-    };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(i64::MAX);
-    if available_at <= now {
-        return;
-    }
-    if let Ok(mut values) = MEDIA_SOURCE_AVAILABLE_AT
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        values.insert(url.to_string(), available_at);
-    }
 }
 
 /// Creates the input passed to FFmpeg's custom AVIO bridge.  Unlike
@@ -1128,12 +1152,11 @@ pub(crate) fn create_ffmpeg_avio_input(
     available_at: Option<i64>,
     download_speed_meter: DownloadSpeedMeterHandle,
 ) -> Result<FfmpegAvioInput, String> {
-    if !is_http_url(source_url) {
-        return Err("FFmpeg AVIO only accepts HTTP(S) sources".to_string());
-    }
+    let url = parse_http_url(source_url)
+        .ok_or_else(|| "FFmpeg AVIO only accepts HTTP(S) sources".to_string())?;
+    let options = HttpSourceOptions { headers: headers.to_vec(), ..Default::default() };
     Ok(FfmpegAvioInput {
-        remote_url: source_url.to_string(),
-        headers: normalize_headers(headers),
+        upstream: Arc::new(HttpUpstream::new(url, options)),
         available_at,
         app_handle,
         download_speed_meter,
@@ -1146,11 +1169,9 @@ impl FfmpegAvioInput {
         cancelled: Arc<AtomicBool>,
     ) -> Result<FfmpegByteStream, String> {
         Ok(FfmpegByteStream {
-            remote_url: self.remote_url.clone(),
-            headers: self.headers.clone(),
+            upstream: self.upstream.clone(),
             available_at: self.available_at,
-            basic_auth: lookup_basic_auth(&self.remote_url),
-            client: build_blocking_client(&self.app_handle, &self.remote_url)?,
+            client: build_blocking_client(&self.app_handle, self.upstream.url.as_str())?,
             response: None,
             position: 0,
             size: None,
@@ -1210,26 +1231,26 @@ impl FfmpegByteStream {
                 .as_mut()
                 .expect("response was opened above")
                 .read(buffer)
-            {
-                Ok(read) => {
-                    self.download_speed_recorder
-                        .record_transfer(read, started_at, Instant::now());
-                    self.position = self.position.saturating_add(read as u64);
-                    return Ok(read);
+                {
+                    Ok(read) => {
+                        self.download_speed_recorder
+                            .record_transfer(read, started_at, Instant::now());
+                        self.position = self.position.saturating_add(read as u64);
+                        return Ok(read);
+                    }
+                    Err(error) if attempt < FETCH_REMOTE_MAX_RETRIES => {
+                        debug!(
+                            "media gateway: restarting FFmpeg AVIO range read at offset={} after error={error}",
+                            self.position
+                        );
+                        self.response = None;
+                        std::thread::sleep(FETCH_REMOTE_RETRY_DELAY);
+                        self.open_at(self.position)?;
+                    }
+                    Err(error) => {
+                        return Err(format!("media gateway response read failed: {error}"));
+                    }
                 }
-                Err(error) if attempt < FETCH_REMOTE_MAX_RETRIES => {
-                    debug!(
-                        "media gateway: restarting FFmpeg AVIO range read at offset={} after error={error}",
-                        self.position
-                    );
-                    self.response = None;
-                    std::thread::sleep(FETCH_REMOTE_RETRY_DELAY);
-                    self.open_at(self.position)?;
-                }
-                Err(error) => {
-                    return Err(format!("media gateway response read failed: {error}"));
-                }
-            }
         }
         unreachable!("the retry loop always returns")
     }
@@ -1259,7 +1280,7 @@ impl FfmpegByteStream {
         } else {
             base.checked_sub(offset.unsigned_abs())
         }
-        .ok_or_else(|| "FFmpeg requested an invalid input seek position".to_string())?;
+            .ok_or_else(|| "FFmpeg requested an invalid input seek position".to_string())?;
         self.position = position;
         self.response = None;
         self.parallel_reader = None;
@@ -1308,10 +1329,8 @@ impl FfmpegByteStream {
 
     fn range_request(&self) -> FfmpegRangeRequest {
         FfmpegRangeRequest {
-            remote_url: self.remote_url.clone(),
-            headers: self.headers.clone(),
+            upstream: self.upstream.clone(),
             available_at: self.available_at,
-            basic_auth: self.basic_auth.clone(),
             client: self.client.clone(),
             cancelled: self.cancelled.clone(),
             version: self.parallel_version.clone(),
@@ -1323,7 +1342,7 @@ impl FfmpegByteStream {
         // if they hold all of the prefetch slots.
         if self.parallel_slots.available_permits() == 0
             || !parallel_range_enabled()
-            || is_parallel_range_excluded_url(&self.remote_url)
+            || is_parallel_range_excluded_url(self.upstream.url.as_str())
         {
             return;
         }
@@ -1343,7 +1362,7 @@ impl FfmpegByteStream {
             let probe_range = ByteRange { start: 0, end: 0 };
             if size < PARALLEL_RANGE_MIN_BYTES
                 || validate_range_response(response.status(), response.headers(), probe_range, size)
-                    .is_err()
+                .is_err()
             {
                 return;
             }
@@ -1359,7 +1378,7 @@ impl FfmpegByteStream {
         ));
         debug!(
             "media gateway: enabled FFmpeg AVIO parallel range prefetch url={} size={} chunk={} connections={}",
-            redact_url(&self.remote_url),
+            redact_url(self.upstream.url.as_str()),
             size,
             PARALLEL_RANGE_CHUNK_BYTES,
             PARALLEL_RANGE_CONNECTIONS,
@@ -1375,7 +1394,7 @@ impl FfmpegRangeRequest {
         reader_cancelled: Option<&AtomicBool>,
     ) -> Result<BlockingResponse, String> {
         wait_until_source_available_blocking(
-            &self.remote_url,
+            self.upstream.url.as_str(),
             self.available_at,
             &self.cancelled,
         )?;
@@ -1385,11 +1404,11 @@ impl FfmpegRangeRequest {
         );
         let mut last_error = String::new();
         let mut retry_delay = FETCH_REMOTE_RETRY_DELAY;
+        let cancelled = || {
+            self.cancelled.load(Ordering::Acquire)
+            || reader_cancelled.is_some_and(|state| state.load(Ordering::Acquire))
+        };
         for attempt in 0..=FETCH_REMOTE_MAX_RETRIES {
-            let cancelled = || {
-                self.cancelled.load(Ordering::Acquire)
-                    || reader_cancelled.is_some_and(|state| state.load(Ordering::Acquire))
-            };
             if cancelled() {
                 return Err("FFmpeg input was cancelled".to_string());
             }
@@ -1399,17 +1418,15 @@ impl FfmpegRangeRequest {
                     return Err("FFmpeg input was cancelled".to_string());
                 }
             }
-            let mut request = self
-                .client
-                .get(&self.remote_url)
-                .header(ACCEPT_ENCODING, "identity")
-                .header(RANGE, &range);
-            if let Some(version) = &self.version {
-                request = request.header(IF_RANGE, &version.etag);
-            }
-            request = apply_blocking_basic_auth(request, self.basic_auth.as_ref());
-            request = apply_blocking_headers(request, &self.headers);
-            match request.send() {
+            match send_blocking_http_request(
+                &self.client,
+                Method::GET,
+                &self.upstream,
+                Some(&range),
+                self.version.as_ref().map(|version| &version.etag),
+                UPSTREAM_READ_TIMEOUT,
+                cancelled,
+            ) {
                 Ok(response) if response.status().is_success() => {
                     if let Some(version) = &self.version {
                         version.validate(response.status(), response.url(), response.headers())?;
@@ -1427,7 +1444,7 @@ impl FfmpegRangeRequest {
                             "media gateway: honoring upstream Retry-After for FFmpeg AVIO status={} delay_ms={} url={}",
                             status,
                             retry_delay.as_millis(),
-                            redact_url(&self.remote_url),
+                            redact_url(self.upstream.url.as_str()),
                         );
                         continue;
                     }
@@ -1435,13 +1452,14 @@ impl FfmpegRangeRequest {
                         "media gateway upstream returned HTTP {status} for byte range {range}",
                     ));
                 }
-                Err(error) => {
+                Err(HttpRequestError::Transport(error)) => {
                     last_error = error.to_string();
                     retry_delay = FETCH_REMOTE_RETRY_DELAY;
                     if !error.is_connect() && !error.is_request() {
                         break;
                     }
                 }
+                Err(error) => return Err(error.message()),
             }
         }
         Err(format!("media gateway range request failed: {last_error}"))
@@ -1526,7 +1544,7 @@ impl ParallelRangeReader {
                     let data = fetch_blocking_parallel_range(
                         &request, range, total_size, &cancelled, &recorder,
                     )
-                    .map(|bytes| ParallelRangeChunk { bytes, _permit: permit });
+                        .map(|bytes| ParallelRangeChunk { bytes, _permit: permit });
                     let _ = sender.send(ParallelRangeResult { start, data });
                 })
                 .map_err(|error| format!("failed to start an FFmpeg range worker: {error}"))?;
@@ -1600,34 +1618,27 @@ fn response_size(response: &BlockingResponse, requested_start: u64) -> Result<Op
         return Ok(Some(total));
     }
     Ok(response
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .and_then(|length| requested_start.checked_add(length)))
+       .headers()
+       .get(CONTENT_LENGTH)
+       .and_then(|value| value.to_str().ok())
+       .and_then(|value| value.parse::<u64>().ok())
+       .and_then(|length| requested_start.checked_add(length)))
 }
 
-fn build_blocking_client(
-    app_handle: &AppHandle,
-    remote_url: &str,
-) -> Result<BlockingClient, String> {
+fn build_blocking_client(app_handle: &AppHandle, remote_url: &str) -> Result<BlockingClient, String> {
     crate::network::tls::ensure_rustls_crypto_provider();
-    let certificate = lookup_tls_certificate(remote_url);
     let proxy_key = crate::network::proxy::current_proxy_key(app_handle)?;
     let builder = BlockingClient::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(UPSTREAM_READ_TIMEOUT)
         .pool_idle_timeout(Duration::from_secs(30))
-        .redirect(crate::network::tls::no_tls_downgrade_redirects())
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
         .no_gzip()
         .no_brotli()
         .no_zstd()
         .no_deflate();
-    let builder = crate::network::tls::configure_pinned_blocking_client_builder(
-        builder,
-        certificate.as_deref(),
-    )?;
-    let builder = if certificate.is_some() || is_loopback_media_url(remote_url) {
+    let builder = if is_loopback_media_url(remote_url) {
         builder
     } else if let Some(proxy_url) = proxy_key.as_deref() {
         let proxy = reqwest::Proxy::all(proxy_url).map_err(|error| error.to_string())?;
@@ -1635,49 +1646,7 @@ fn build_blocking_client(
     } else {
         builder
     };
-    builder.build().map_err(|error| error.to_string())
-}
-
-fn apply_blocking_basic_auth(
-    request: reqwest::blocking::RequestBuilder,
-    basic_auth: Option<&BasicAuth>,
-) -> reqwest::blocking::RequestBuilder {
-    match basic_auth {
-        Some((username, password)) => request.basic_auth(username, Some(password)),
-        None => request,
-    }
-}
-
-fn apply_blocking_headers(
-    mut request: reqwest::blocking::RequestBuilder,
-    headers: &ProxyHeaders,
-) -> reqwest::blocking::RequestBuilder {
-    if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("user-agent")) {
-        request = request.header(USER_AGENT, HTTP_USER_AGENT);
-    }
-    for (name, value) in headers {
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            continue;
-        };
-        let Ok(header_value) = HeaderValue::from_str(value) else {
-            continue;
-        };
-        request = request.header(header_name, header_value);
-    }
-    request
-}
-
-pub(crate) fn register_headers(playback_url: &str, headers: &[(String, String)]) {
-    let normalized = normalize_headers(headers);
-    if normalized.is_empty() {
-        return;
-    }
-    if let Ok(mut headers_map) = MEDIA_SOURCE_HEADERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        headers_map.insert(playback_url.to_string(), normalized);
-    }
+    builder.build().map_err(|error| error.without_url().to_string())
 }
 
 pub(crate) fn start_loopback_listener(app_handle: AppHandle) -> Result<(), String> {
@@ -1705,13 +1674,13 @@ pub(crate) fn start_loopback_listener(app_handle: AppHandle) -> Result<(), Strin
                 .enable_time()
                 .thread_name("nira-media-gateway-worker")
                 .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    warn!("media gateway: failed to create async runtime: {error}");
-                    return;
-                }
-            };
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        warn!("media gateway: failed to create async runtime: {error}");
+                        return;
+                    }
+                };
             runtime.block_on(async move {
                 match TcpListener::from_std(listener) {
                     Ok(listener) => serve_loopback(listener, app_handle).await,
@@ -1746,13 +1715,13 @@ fn start_lan_listener(app_handle: AppHandle) -> Result<u16, String> {
                 .enable_time()
                 .thread_name("nira-cast-media-gateway-worker")
                 .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    warn!("media gateway: failed to create LAN runtime: {error}");
-                    return;
-                }
-            };
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        warn!("media gateway: failed to create LAN runtime: {error}");
+                        return;
+                    }
+                };
             runtime.block_on(async move {
                 match TcpListener::from_std(listener) {
                     Ok(listener) => {
@@ -1778,48 +1747,50 @@ pub(crate) fn create_loopback_https_media_url(url: &str) -> Option<String> {
     if !is_https_url(url) {
         return None;
     }
-    let proxied = create_loopback_media_url_for_http(url)?;
-    info!("media gateway: rewrote HTTPS stream url={}", redact_url(url));
-    Some(proxied)
+    create_loopback_http_media_url(url)
 }
 
 pub(crate) fn create_loopback_http_media_url(url: &str) -> Option<String> {
-    if !is_http_url(url) {
-        return None;
-    }
-    let proxied = create_loopback_media_url_for_http(url)?;
+    create_loopback_http_media_url_with_options(url, HttpSourceOptions::default())
+}
+
+pub(crate) fn create_loopback_http_media_url_with_options(
+    url: &str,
+    options: HttpSourceOptions,
+) -> Option<String> {
+    let backend = HttpMediaSourceBackend::new(parse_http_url(url)?, options);
+    let proxied = create_loopback_media_url_for_source(Arc::new(backend))?;
     info!("media gateway: rewrote HTTP stream url={}", redact_url(url));
     Some(proxied)
 }
 
-pub(crate) fn create_loopback_smb_media_url(url: &str) -> Option<String> {
-    if !crate::mpv::USE_SMB_STREAM_PROXY {
-        return None;
+pub(crate) fn create_loopback_smb_media_url(open_url: &str) -> Option<String> {
+    let origin = smb_media_origin(open_url)?;
+    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
+    let mut registry = media_source_registry().lock().ok()?;
+    let token = register_loopback_smb_source(&mut registry, origin, open_url);
+    Some(format!("{base}/stream/{token}"))
+}
+
+fn register_loopback_smb_source(
+    registry: &mut MediaSourceRegistry,
+    origin: String,
+    open_url: &str,
+) -> String {
+    let matching_token = registry.find_token_matching(|backend| {
+        backend.matches_loopback_smb_source(&origin, open_url)
+    });
+    if let Some(token) = matching_token {
+        debug!("media gateway: reused SMB backend url={}", redact_url(&origin));
+        return token;
     }
-    if !is_smb_url(url) {
-        return None;
-    }
-    // Reuse an existing backend for the same origin URL if available
-    if let Some(proxied) = loopback_media_url_for_existing_origin(url) {
-        info!("media gateway: reused SMB backend url={}", redact_url(url));
-        return Some(proxied);
-    }
-    let open_url = lookup_basic_auth(url)
-        .and_then(|(username, password)| {
-            crate::network::protocols::smb::playback_url_with_credentials(
-                url,
-                &username,
-                &password,
-            )
-            .ok()
-        })
-        .unwrap_or_else(|| url.to_string());
-    let proxied = create_loopback_media_url_for_source(Arc::new(SmbMediaSourceBackend::new(
-        url.to_string(),
-        open_url,
-    )))?;
-    info!("media gateway: rewrote SMB stream url={}", redact_url(url));
-    Some(proxied)
+    info!("media gateway: rewrote SMB stream url={}", redact_url(&origin));
+    let token = uuid::Uuid::new_v4().to_string();
+    registry.insert(
+        token.clone(),
+        Arc::new(SmbMediaSourceBackend::new(origin, open_url.to_string(), true)),
+    );
+    token
 }
 
 /// Registers an HTTP(S) source for one receiver and returns an opaque LAN URL. This endpoint is
@@ -1830,15 +1801,15 @@ pub(crate) fn create_cast_http_media_url(
     session_id: &str,
     receiver_ip: Ipv4Addr,
     source_url: &str,
+    options: HttpSourceOptions,
 ) -> Result<String, String> {
-    if !is_http_url(source_url) {
-        return Err("cast media gateway only accepts HTTP(S) media sources".to_string());
-    }
+    let source_url = parse_http_url(source_url)
+        .ok_or_else(|| "cast media gateway only accepts HTTP(S) media sources".to_string())?;
     create_cast_media_url_for_backend(
         app_handle,
         session_id,
         receiver_ip,
-        |endpoint| Arc::new(HttpMediaSourceBackend::for_cast(source_url.to_string(), endpoint)),
+        |endpoint| Arc::new(HttpMediaSourceBackend::for_cast(source_url, endpoint, options)),
     )
 }
 
@@ -1866,7 +1837,7 @@ pub(crate) fn create_cast_hls_cmaf_media_url(
     video_available_at: Option<i64>,
     audio_available_at: Option<i64>,
 ) -> Result<String, String> {
-    if !is_http_url(video_url) || !is_http_url(audio_url) {
+    if parse_http_url(video_url).is_none() || parse_http_url(audio_url).is_none() {
         return Err("cast CMAF source URLs must be HTTP(S)".to_string());
     }
     let download_speed_meter = new_download_speed_meter();
@@ -1907,7 +1878,7 @@ pub(crate) fn create_cast_progressive_remux_media_url(
     video_available_at: Option<i64>,
     audio_available_at: Option<i64>,
 ) -> Result<String, String> {
-    if !is_http_url(video_url) || !is_http_url(audio_url) {
+    if parse_http_url(video_url).is_none() || parse_http_url(audio_url).is_none() {
         return Err("cast progressive remux source URLs must be HTTP(S)".to_string());
     }
     let download_speed_meter = new_download_speed_meter();
@@ -1942,26 +1913,15 @@ pub(crate) fn create_cast_smb_media_url(
     app_handle: AppHandle,
     session_id: &str,
     receiver_ip: Ipv4Addr,
-    source_url: &str,
+    open_url: &str,
 ) -> Result<String, String> {
-    if !is_smb_url(source_url) {
-        return Err("cast media gateway only accepts SMB media sources".to_string());
-    }
-    let open_url = lookup_basic_auth(source_url)
-        .and_then(|(username, password)| {
-            crate::network::protocols::smb::playback_url_with_credentials(
-                source_url,
-                &username,
-                &password,
-            )
-            .ok()
-        })
-        .unwrap_or_else(|| source_url.to_string());
+    let origin = smb_media_origin(open_url)
+        .ok_or_else(|| "cast media gateway only accepts SMB media sources".to_string())?;
     create_cast_media_url_for_backend(
         app_handle,
         session_id,
         receiver_ip,
-        move |_| Arc::new(SmbMediaSourceBackend::new(source_url.to_string(), open_url)),
+        move |_| Arc::new(SmbMediaSourceBackend::new(origin, open_url.to_string(), false)),
     )
 }
 
@@ -1971,42 +1931,42 @@ fn create_cast_media_url_for_backend<F>(
     receiver_ip: Ipv4Addr,
     create_backend: F,
 ) -> Result<String, String>
-where
+    where
     F: FnOnce(CastMediaEndpoint) -> Arc<dyn MediaSourceBackend>,
-{
-    cleanup_expired_cast_media_leases();
-    let port = match start_lan_listener(app_handle) {
-        Ok(port) => port,
-        Err(error) => return Err(error),
-    };
-    let local_ip = match crate::network::local_address::local_ipv4_for_target(receiver_ip) {
-        Ok(ip) => ip,
-        Err(error) => return Err(error),
-    };
-    let endpoint = CastMediaEndpoint {
-        public_base_url: format!("http://{local_ip}:{port}"),
-        lease_token: uuid::Uuid::new_v4().to_string(),
-    };
-    let source_id = register_media_source(create_backend(endpoint.clone()))
-        .ok_or_else(|| "failed to register cast media source".to_string())?;
-    let lease = CastMediaLease::new_with_token(
-        endpoint.lease_token,
-        session_id.to_string(),
-        source_id.clone(),
-        IpAddr::V4(receiver_ip),
-        CAST_MEDIA_LEASE_TTL,
-    );
-    let media_path = lease.media_path();
-    if let Err(error) = cast_media_leases()
-        .lock()
-        .map_err(|error| error.to_string())?
-        .insert(lease)
     {
-        remove_media_sources(vec![source_id]);
-        return Err(error);
+        cleanup_expired_cast_media_leases();
+        let port = match start_lan_listener(app_handle) {
+            Ok(port) => port,
+            Err(error) => return Err(error),
+        };
+        let local_ip = match crate::network::local_address::local_ipv4_for_target(receiver_ip) {
+            Ok(ip) => ip,
+            Err(error) => return Err(error),
+        };
+        let endpoint = CastMediaEndpoint {
+            public_base_url: format!("http://{local_ip}:{port}"),
+            lease_token: uuid::Uuid::new_v4().to_string(),
+        };
+        let source_id = register_media_source(create_backend(endpoint.clone()))
+            .ok_or_else(|| "failed to register cast media source".to_string())?;
+        let lease = CastMediaLease::new_with_token(
+            endpoint.lease_token,
+            session_id.to_string(),
+            source_id.clone(),
+            IpAddr::V4(receiver_ip),
+            CAST_MEDIA_LEASE_TTL,
+        );
+        let media_path = lease.media_path();
+        if let Err(error) = cast_media_leases()
+            .lock()
+            .map_err(|error| error.to_string())?
+            .insert(lease)
+        {
+            remove_media_sources(vec![source_id]);
+            return Err(error);
+        }
+        Ok(format!("{}{media_path}", endpoint.public_base_url))
     }
-    Ok(format!("{}{media_path}", endpoint.public_base_url))
-}
 
 /// Revokes every LAN URL and source backend belonging to a cast session.
 #[allow(dead_code)]
@@ -2018,11 +1978,18 @@ pub(crate) fn revoke_cast_media_session(session_id: &str) {
     release_cast_media_leases(revoked);
 }
 
-fn is_http_url(raw: &str) -> bool {
-    let Ok(url) = Url::parse(raw) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
+/// Observes completed byte delivery for the active lease's primary local MP4 source.
+/// The token changes when a new GET begins and can be checked against later observations.
+pub(crate) fn cast_local_file_tail_delivery(session_id: &str) -> Option<u64> {
+    let leases = cast_media_leases().lock().ok()?;
+    let source_id = leases.active_primary_source(session_id)?;
+    let backend = media_source_registry().lock().ok()?.get(source_id)?;
+    backend.local_file_tail_delivery()
+}
+
+fn parse_http_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
 }
 
 fn is_https_url(raw: &str) -> bool {
@@ -2032,11 +1999,14 @@ fn is_https_url(raw: &str) -> bool {
     url.scheme() == "https"
 }
 
-fn is_smb_url(raw: &str) -> bool {
-    let Ok(url) = Url::parse(raw) else {
-        return false;
-    };
-    url.scheme().eq_ignore_ascii_case("smb")
+fn smb_media_origin(open_url: &str) -> Option<String> {
+    let mut url = Url::parse(open_url).ok()?;
+    if url.scheme() != "smb" {
+        return None;
+    }
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    Some(url.to_string())
 }
 
 fn media_source_registry() -> &'static Mutex<MediaSourceRegistry> {
@@ -2044,69 +2014,17 @@ fn media_source_registry() -> &'static Mutex<MediaSourceRegistry> {
 }
 
 fn remove_media_sources(source_ids: impl IntoIterator<Item = String>) {
-    let (removed_origins, removed_backends) = {
+    let removed_backends = {
         let Ok(mut sources) = media_source_registry().lock() else {
             return;
         };
-        let removed_backends = source_ids
-            .into_iter()
-            .filter_map(|source_id| sources.remove(&source_id))
-            .collect::<Vec<_>>();
-        let removed_origins = removed_backends
-            .iter()
-            .map(|backend| backend.origin().to_string())
-            .into_iter()
-            .filter(|origin| !sources.has_origin(origin))
-            .collect::<Vec<_>>();
-        (removed_origins, removed_backends)
+        source_ids
+        .into_iter()
+        .filter_map(|source_id| sources.remove(&source_id))
+        .collect::<Vec<_>>()
     };
     for backend in &removed_backends {
         backend.shutdown();
-    }
-    if removed_origins.is_empty() {
-        return;
-    }
-    if let Ok(mut auth) = MEDIA_SOURCE_BASIC_AUTH
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        for origin in &removed_origins {
-            auth.remove(origin);
-        }
-    }
-    let active_certificates = MEDIA_SOURCE_TLS_CERTIFICATES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .map(|mut certificates| {
-            for origin in &removed_origins {
-                certificates.remove(origin);
-            }
-            certificates.values().cloned().collect::<HashSet<_>>()
-        });
-    if let Some(active_certificates) = active_certificates {
-        if let Ok(mut clients) = MEDIA_GATEWAY_PINNED_CLIENTS
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-        {
-            clients.retain(|certificate, _| active_certificates.contains(certificate));
-        }
-    }
-    if let Ok(mut headers) = MEDIA_SOURCE_HEADERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        for origin in &removed_origins {
-            headers.remove(origin);
-        }
-    }
-    if let Ok(mut availability) = MEDIA_SOURCE_AVAILABLE_AT
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        for origin in &removed_origins {
-            availability.remove(origin);
-        }
     }
 }
 
@@ -2133,23 +2051,23 @@ fn cast_media_leases() -> &'static Mutex<CastMediaLeaseRegistry> {
 
 pub(crate) fn download_speed_bps() -> f64 {
     ACTIVE_MEDIA_SOURCES
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|backends| backends.as_ref().cloned())
-        .map(|backends| {
-            backends
-                .iter()
-                .filter_map(|backend| {
-                    backend
-                        .download_speed_meter()
-                        .lock()
-                        .ok()
-                        .map(|meter| meter.speed_bps())
-                })
-                .sum()
+    .get_or_init(|| Mutex::new(None))
+    .lock()
+    .ok()
+    .and_then(|backends| backends.as_ref().cloned())
+    .map(|backends| {
+        backends
+        .iter()
+        .filter_map(|backend| {
+            backend
+            .download_speed_meter()
+            .lock()
+            .ok()
+            .map(|meter| meter.speed_bps())
         })
-        .unwrap_or(0.0)
+        .sum()
+    })
+    .unwrap_or(0.0)
 }
 
 pub(crate) fn begin_download_speed_activation(url: &str) -> DownloadSpeedActivation {
@@ -2215,13 +2133,9 @@ pub(crate) fn is_loopback_media_url(url: &str) -> bool {
         return false;
     };
     base.scheme() == candidate.scheme()
-        && base.host_str() == candidate.host_str()
-        && base.port_or_known_default() == candidate.port_or_known_default()
-        && candidate.path().starts_with("/stream/")
-}
-
-fn create_loopback_media_url_for_http(raw: &str) -> Option<String> {
-    create_loopback_media_url_for_source(Arc::new(HttpMediaSourceBackend::new(raw.to_string())))
+    && base.host_str() == candidate.host_str()
+    && base.port_or_known_default() == candidate.port_or_known_default()
+    && candidate.path().starts_with("/stream/")
 }
 
 fn create_loopback_media_url_for_source(backend: Arc<dyn MediaSourceBackend>) -> Option<String> {
@@ -2236,26 +2150,31 @@ fn register_media_source(backend: Arc<dyn MediaSourceBackend>) -> Option<String>
     Some(token)
 }
 
-fn loopback_media_url_for_existing_origin(origin: &str) -> Option<String> {
-    let base = LOOPBACK_MEDIA_BASE_URL.get()?;
-    let token = media_source_registry().lock().ok()?.find_token_by_origin(origin)?;
-    Some(format!("{base}/stream/{token}"))
+pub(crate) fn network_disc_device(url: &str) -> Option<(&'static str, &str)> {
+    [("dvd://longest/", "soia-dvd"), ("bluray://longest/", "soia-bluray")]
+    .into_iter()
+    .find_map(|(prefix, protocol)| {
+        let device_url = url.strip_prefix(prefix)?;
+        is_loopback_media_url(device_url).then_some((protocol, device_url))
+    })
 }
 
 fn media_sources_for_playback_url(url: &str) -> Vec<Arc<dyn MediaSourceBackend>> {
     let urls = if url.starts_with("edl://") {
         edl_stream_urls(url)
+    } else if let Some((_, device_url)) = network_disc_device(url) {
+        vec![device_url]
     } else {
         vec![url]
     };
     urls.into_iter()
-        .filter_map(media_source_for_loopback_url)
-        .fold(Vec::new(), |mut backends, backend| {
-            if !backends.iter().any(|existing| Arc::ptr_eq(existing, &backend)) {
-                backends.push(backend);
-            }
-            backends
-        })
+    .filter_map(media_source_for_loopback_url)
+    .fold(Vec::new(), |mut backends, backend| {
+        if !backends.iter().any(|existing| Arc::ptr_eq(existing, &backend)) {
+            backends.push(backend);
+        }
+        backends
+    })
 }
 
 fn media_source_for_loopback_url(url: &str) -> Option<Arc<dyn MediaSourceBackend>> {
@@ -2299,10 +2218,7 @@ fn redact_url(raw: &str) -> String {
     let Ok(mut url) = Url::parse(raw) else {
         return raw.to_string();
     };
-    if !url.username().is_empty() {
-        let _ = url.set_username("<user>");
-        let _ = url.set_password(Some("<redacted>"));
-    }
+    clear_url_userinfo(&mut url);
     url.set_query(None);
     url.set_fragment(None);
     url.to_string()
@@ -2310,8 +2226,8 @@ fn redact_url(raw: &str) -> String {
 
 fn is_client_disconnect_error(error: &str) -> bool {
     error.contains("Broken pipe")
-        || error.contains("Connection reset by peer")
-        || error.contains("connection reset by peer")
+    || error.contains("Connection reset by peer")
+    || error.contains("connection reset by peer")
 }
 
 async fn serve_loopback(listener: TcpListener, app_handle: AppHandle) {
@@ -2411,11 +2327,9 @@ async fn handle_lan_connection_with_context(
         write_status(&mut stream, 410, "Gone", b"cast media unavailable").await?;
         return Ok(());
     };
-    let token_prefix = route.lease_token.chars().take(8).collect::<String>();
-    debug!("media gateway: dispatch LAN backend={} token_prefix={token_prefix}", backend.label());
     backend
-        .handle(app_handle, &mut stream, &method, range.as_deref())
-        .await
+    .handle(app_handle, &mut stream, &method, range.as_deref())
+    .await
 }
 
 #[allow(dead_code)]
@@ -2447,10 +2361,10 @@ fn parse_cast_media_route(target: &str) -> Option<CastMediaRoute<'_>> {
     }
     let (token, source_id) = value.split_once("/resource/")?;
     (!token.is_empty() && !source_id.is_empty() && !token.contains('/') && !source_id.contains('/'))
-        .then_some(CastMediaRoute {
-            lease_token: token,
-            source_id: Some(source_id),
-        })
+    .then_some(CastMediaRoute {
+        lease_token: token,
+        source_id: Some(source_id),
+    })
 }
 
 async fn handle_connection(mut stream: TcpStream, app_handle: &AppHandle) -> Result<(), String> {
@@ -2464,7 +2378,7 @@ async fn handle_connection(mut stream: TcpStream, app_handle: &AppHandle) -> Res
                 "Request Header Fields Too Large",
                 b"request header too large",
             )
-            .await?;
+                .await?;
             return Ok(());
         }
         RequestHeaderRead::Incomplete => {
@@ -2491,35 +2405,36 @@ async fn handle_connection(mut stream: TcpStream, app_handle: &AppHandle) -> Res
         redact_url(backend.origin())
     );
     backend
-        .handle(Some(app_handle), &mut stream, &method, range.as_deref())
-        .await
+    .handle(Some(app_handle), &mut stream, &method, range.as_deref())
+    .await
 }
 
 async fn handle_http_stream_source(
-    app_handle: &AppHandle,
+    app_handle: Option<&AppHandle>,
     stream: &mut TcpStream,
     method: &str,
-    remote_url: &str,
     range: Option<&str>,
-    download_speed_recorder: &DownloadSpeedRecorder,
-    cast_endpoint: Option<&CastMediaEndpoint>,
+    backend: &HttpMediaSourceBackend,
 ) -> Result<(), String> {
+    let upstream = &backend.upstream;
+    let remote_url = upstream.url.as_str();
+    let download_speed_recorder = DownloadSpeedRecorder::new(backend.download_speed_meter.clone());
     debug!("media gateway: fetch {}", redact_url(remote_url));
 
-    let upstream = async {
-        wait_until_source_available(remote_url).await;
-        let client = build_client(app_handle, remote_url)?;
-        let response = fetch_remote(&client, remote_url, range).await?;
+    let fetched = async {
+        wait_until_source_available(remote_url, backend.available_at).await;
+        let client = build_client(app_handle, upstream.tls_certificate.as_deref())?;
+        let response = fetch_remote(&client, upstream, range).await?;
         Ok::<_, String>((client, response))
     };
-    let (client, response) = match upstream.await {
+    let (client, response) = match fetched.await {
         Ok(upstream) => upstream,
         Err(error) => {
             warn!(
                 "media gateway: upstream fetch failed url={} error={error}",
                 redact_url(remote_url)
             );
-            write_status(stream, 502, "Bad Gateway", error.as_bytes()).await?;
+            write_status(stream, 502, "Bad Gateway", b"upstream fetch failed").await?;
             return Ok(());
         }
     };
@@ -2541,12 +2456,9 @@ async fn handle_http_stream_source(
             diagnostic_host(remote_url),
             code,
             reason,
-            crate::network::proxy::current_proxy_key(app_handle)
-                .ok()
-                .flatten()
-                .is_some(),
+            app_handle.is_some_and(|app| crate::network::proxy::current_proxy_key(app).ok().flatten().is_some()),
             range.is_some(),
-            diagnostic_request_header_names(remote_url, range),
+            diagnostic_request_header_names(upstream, range),
             content_type,
             body.len(),
             diagnostic_error_body_summary(&body),
@@ -2556,6 +2468,7 @@ async fn handle_http_stream_source(
     }
 
     if should_rewrite_playlist(remote_url, &response) {
+        let playlist_url = response.url().clone();
         let content_type = content_type(&response);
         let reason = status.canonical_reason().unwrap_or("OK").to_string();
         let read_started_at = Instant::now();
@@ -2571,14 +2484,7 @@ async fn handle_http_stream_source(
             Instant::now(),
         );
         let text = String::from_utf8_lossy(&bytes);
-        let inherited_headers = lookup_headers(remote_url);
-        let body = match rewrite_playlist_for_endpoint(
-            remote_url,
-            &text,
-            inherited_headers.as_deref(),
-            &download_speed_recorder.meter,
-            cast_endpoint,
-        ) {
+        let body = match rewrite_playlist_for_endpoint(backend, &playlist_url, &text) {
             Ok(body) => body.into_bytes(),
             Err(error) => {
                 warn!("media gateway: failed to register HLS child resource: {error}");
@@ -2595,7 +2501,7 @@ async fn handle_http_stream_source(
             None,
             None,
         )
-        .await?;
+            .await?;
         if method != "HEAD" {
             stream
                 .write_all(&body)
@@ -2609,36 +2515,30 @@ async fn handle_http_stream_source(
         &client,
         stream,
         method,
-        remote_url,
+        upstream,
         range,
         response,
-        download_speed_recorder,
+        &download_speed_recorder,
     )
     .await
 }
 
 fn diagnostic_host(remote_url: &str) -> String {
     Url::parse(remote_url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .unwrap_or_else(|| "<invalid>".to_string())
+    .ok()
+    .and_then(|url| url.host_str().map(str::to_string))
+    .unwrap_or_else(|| "<invalid>".to_string())
 }
 
-fn diagnostic_request_header_names(remote_url: &str, range: Option<&str>) -> Vec<String> {
+fn diagnostic_request_header_names(upstream: &HttpUpstream, range: Option<&str>) -> Vec<String> {
     let mut names = vec!["accept-encoding".to_string(), "user-agent".to_string()];
     if range.is_some() {
         names.push("range".to_string());
     }
-    if lookup_basic_auth(remote_url).is_some() {
+    if upstream.basic_auth.is_some() {
         names.push("authorization".to_string());
     }
-    if let Some(headers) = lookup_headers(remote_url) {
-        names.extend(
-            headers
-                .into_iter()
-                .map(|(name, _)| name.to_ascii_lowercase()),
-        );
-    }
+    names.extend(upstream.headers.iter().map(|(name, _)| name.to_ascii_lowercase()));
     names.sort();
     names.dedup();
     names
@@ -2708,14 +2608,14 @@ async fn handle_smb_stream_source(
                 stream,
                 StatusCode::RANGE_NOT_SATISFIABLE.as_u16(),
                 StatusCode::RANGE_NOT_SATISFIABLE
-                    .canonical_reason()
-                    .unwrap_or("Range Not Satisfiable"),
+                .canonical_reason()
+                .unwrap_or("Range Not Satisfiable"),
                 "text/plain; charset=utf-8",
                 Some(0),
                 Some(&format!("bytes */{total_size}")),
                 Some("bytes"),
             )
-            .await?;
+                .await?;
             return Ok(());
         };
         (
@@ -2743,7 +2643,7 @@ async fn handle_smb_stream_source(
         content_range.as_deref(),
         Some("bytes"),
     )
-    .await?;
+        .await?;
 
     if method == "HEAD" || content_length == 0 {
         return Ok(());
@@ -2860,14 +2760,14 @@ async fn read_request_header(stream: &mut TcpStream) -> Result<RequestHeaderRead
 
 fn request_header_end(bytes: &[u8]) -> Option<usize> {
     bytes
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| index + 4)
-        .or_else(|| {
-            bytes.windows(2)
-                .position(|window| window == b"\n\n")
-                .map(|index| index + 2)
-        })
+    .windows(4)
+    .position(|window| window == b"\r\n\r\n")
+    .map(|index| index + 4)
+    .or_else(|| {
+        bytes.windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|index| index + 2)
+    })
 }
 
 fn parse_request(request: &str) -> Result<(String, String, Option<String>), String> {
@@ -2879,7 +2779,7 @@ fn parse_request(request: &str) -> Result<(String, String, Option<String>), Stri
     let range = lines.find_map(|line| {
         line.split_once(':').and_then(|(name, value)| {
             name.eq_ignore_ascii_case("range")
-                .then(|| value.trim().to_string())
+            .then(|| value.trim().to_string())
         })
     });
     Ok((method, target, range))
@@ -2891,13 +2791,13 @@ async fn read_bounded_response_prefix(
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(
         response
-            .content_length()
-            .and_then(|len| usize::try_from(len).ok())
-            .unwrap_or(0)
-            .min(max_bytes),
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes),
     );
     while out.len() < max_bytes {
-        let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? else {
+        let Some(chunk) = response.chunk().await.map_err(|error| error.without_url().to_string())? else {
             break;
         };
         let remaining = max_bytes - out.len();
@@ -2918,12 +2818,12 @@ async fn read_bounded_response_bytes(
     }
     let mut out = Vec::with_capacity(
         response
-            .content_length()
-            .and_then(|len| usize::try_from(len).ok())
-            .unwrap_or(0)
-            .min(max_bytes),
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes),
     );
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.without_url().to_string())? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(format!("{label} exceeded maximum size of {max_bytes} bytes"));
         }
@@ -2932,9 +2832,155 @@ async fn read_bounded_response_bytes(
     Ok(out)
 }
 
+#[derive(Debug)]
+pub(crate) enum HttpRequestError {
+    Transport(reqwest::Error),
+    Policy(&'static str),
+}
+
+impl HttpRequestError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::Transport(error) => error.to_string(),
+            Self::Policy(reason) => reason.to_string(),
+        }
+    }
+}
+
+impl From<reqwest::Error> for HttpRequestError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Transport(error.without_url())
+    }
+}
+
+struct HttpRedirect {
+    url: Url,
+    forward_credentials: bool,
+    hops: usize,
+}
+
+impl HttpRedirect {
+    fn new(url: &Url) -> Self {
+        let mut url = url.clone();
+        clear_url_userinfo(&mut url);
+        Self { url, forward_credentials: true, hops: 0 }
+    }
+
+    fn follow(
+        &mut self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        pinned: bool,
+    ) -> Result<bool, HttpRequestError> {
+        if !matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER
+                     | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT)
+        {
+            return Ok(false);
+        }
+        let Some(mut next) = headers.get(LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| self.url.join(location).ok())
+            else {
+                return Ok(false);
+            };
+        if self.hops >= MAX_HTTP_REDIRECTS {
+            return Err(HttpRequestError::Policy("too many upstream redirects"));
+        }
+        if !matches!(next.scheme(), "http" | "https") {
+            return Err(HttpRequestError::Policy("upstream redirected outside HTTP(S)"));
+        }
+        if self.url.scheme() == "https" && next.scheme() != "https" {
+            return Err(HttpRequestError::Policy("HTTPS server redirected to an insecure URL"));
+        }
+        let same_origin = self.url.origin() == next.origin();
+        if pinned && !same_origin {
+            return Err(HttpRequestError::Policy("pinned HTTPS server redirected to another origin"));
+        }
+
+        // A later hop can reuse public headers, but cannot regain stripped credentials.
+        self.forward_credentials &= same_origin;
+        clear_url_userinfo(&mut next);
+        self.url = next;
+        self.hops += 1;
+        Ok(true)
+    }
+}
+
+fn clear_url_userinfo(url: &mut Url) {
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+}
+
+pub(crate) fn send_blocking_http_request(
+    client: &BlockingClient,
+    method: Method,
+    upstream: &HttpUpstream,
+    range: Option<&str>,
+    if_range: Option<&HeaderValue>,
+    headers_timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<BlockingResponse, HttpRequestError> {
+    let mut redirect = HttpRedirect::new(&upstream.url);
+    let deadline = Instant::now() + headers_timeout;
+    loop {
+        if cancelled() {
+            return Err(HttpRequestError::Policy("upstream request was cancelled"));
+        }
+        if Instant::now() >= deadline {
+            return Err(HttpRequestError::Policy("upstream response headers timed out"));
+        }
+        let mut request = client.request(method.clone(), redirect.url.clone())
+            .headers(upstream.request_headers(redirect.forward_credentials));
+        if let Some((username, password)) = upstream.basic_auth.as_ref().filter(|_| redirect.forward_credentials) {
+            request = request.basic_auth(username, Some(password));
+        }
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        if let Some(if_range) = if_range {
+            request = request.header(IF_RANGE, if_range);
+        }
+        // A per-request reqwest timeout would also limit the lifetime of the streaming body.
+        // The client bounds each blocking call, and this deadline only checks response headers.
+        let response = request.send()?;
+        if Instant::now() >= deadline {
+            return Err(HttpRequestError::Policy("upstream response headers timed out"));
+        }
+        if !redirect.follow(response.status(), response.headers(), upstream.tls_certificate.is_some())? {
+            return Ok(response);
+        }
+    }
+}
+
+async fn send_http_request(
+    client: &Client,
+    upstream: &HttpUpstream,
+    range: Option<&str>,
+    if_range: Option<&HeaderValue>,
+) -> Result<Response, HttpRequestError> {
+    let mut redirect = HttpRedirect::new(&upstream.url);
+    loop {
+        let mut request = client.get(redirect.url.clone())
+            .headers(upstream.request_headers(redirect.forward_credentials));
+        if let Some((username, password)) = upstream.basic_auth.as_ref().filter(|_| redirect.forward_credentials) {
+            request = request.basic_auth(username, Some(password));
+        }
+        if let Some(range) = range {
+            request = request.header(RANGE, range);
+        }
+        if let Some(if_range) = if_range {
+            request = request.header(IF_RANGE, if_range);
+        }
+        let response = request.send().await?;
+        if !redirect.follow(response.status(), response.headers(), upstream.tls_certificate.is_some())? {
+            return Ok(response);
+        }
+    }
+}
+
 async fn fetch_remote(
     client: &Client,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     range: Option<&str>,
 ) -> Result<Response, String> {
     let mut last_error = String::new();
@@ -2945,19 +2991,11 @@ async fn fetch_remote(
                 "media gateway: retrying fetch attempt={} delay_ms={} url={}",
                 attempt,
                 retry_delay.as_millis(),
-                redact_url(remote_url)
+                redact_url(upstream.url.as_str())
             );
             tokio::time::sleep(retry_delay).await;
         }
-        let mut request = client
-            .get(remote_url)
-            .header(ACCEPT_ENCODING, "identity");
-        if let Some(range) = range {
-            request = request.header(RANGE, range);
-        }
-        request = apply_basic_auth(request, remote_url);
-        request = apply_headers(request, remote_url);
-        match request.send().await {
+        match send_http_request(client, upstream, range, None).await {
             Ok(response) => {
                 let status = response.status();
                 let retry_after = retryable_upstream_status(status)
@@ -2970,13 +3008,13 @@ async fn fetch_remote(
                         "media gateway: honoring upstream Retry-After status={} delay_ms={} url={}",
                         status,
                         retry_delay.as_millis(),
-                        redact_url(remote_url),
+                        redact_url(upstream.url.as_str()),
                     );
                     continue;
                 }
                 return Ok(response);
             }
-            Err(error) => {
+            Err(HttpRequestError::Transport(error)) => {
                 last_error = error.to_string();
                 retry_delay = FETCH_REMOTE_RETRY_DELAY;
                 // Only retry on connection-level errors, not on HTTP-level errors.
@@ -2984,16 +3022,13 @@ async fn fetch_remote(
                     break;
                 }
             }
+            Err(error) => return Err(error.message()),
         }
     }
     Err(last_error)
 }
 
-async fn wait_until_source_available(remote_url: &str) {
-    let available_at = MEDIA_SOURCE_AVAILABLE_AT
-        .get()
-        .and_then(|values| values.lock().ok())
-        .and_then(|values| values.get(remote_url).copied());
+async fn wait_until_source_available(remote_url: &str, available_at: Option<i64>) {
     let Some(available_at) = available_at else {
         return;
     };
@@ -3075,38 +3110,36 @@ fn retry_after_delay_value(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds).min(UPSTREAM_RETRY_AFTER_MAX_DELAY))
 }
 
-fn build_client(app_handle: &AppHandle, remote_url: &str) -> Result<Client, String> {
+fn build_client(app_handle: Option<&AppHandle>, certificate: Option<&str>) -> Result<Client, String> {
     crate::network::tls::ensure_rustls_crypto_provider();
-    let certificate = lookup_tls_certificate(remote_url);
+    let builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(UPSTREAM_READ_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .referer(false)
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate();
     if let Some(certificate) = certificate {
-        let mut clients = MEDIA_GATEWAY_PINNED_CLIENTS
-            .get_or_init(|| Mutex::new(HashMap::new()))
+        let mut cached = MEDIA_GATEWAY_PINNED_CLIENT
             .lock()
             .map_err(|error| error.to_string())?;
-        if let Some(client) = clients.get(&certificate) {
+        if let Some((_, client)) = cached.as_ref().filter(|(pin, _)| pin == certificate) {
             return Ok(client.clone());
         }
-        let builder = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(UPSTREAM_READ_TIMEOUT)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .redirect(crate::network::tls::no_tls_downgrade_redirects())
-            .no_gzip()
-            .no_brotli()
-            .no_zstd()
-            .no_deflate();
-        return crate::network::tls::configure_pinned_client_builder(
-            builder,
-            Some(&certificate),
-        )?
-        .build()
-        .map_err(|error| error.to_string())
-        .map(|client| {
-            clients.insert(certificate, client.clone());
-            client
-        });
+        let client = crate::network::tls::configure_pinned_client_builder(builder, Some(certificate))?
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.without_url().to_string())?;
+        *cached = Some((certificate.to_owned(), client.clone()));
+        return Ok(client);
     }
-    let proxy_key = crate::network::proxy::current_proxy_key(app_handle)?;
+    let proxy_key = app_handle
+        .map(crate::network::proxy::current_proxy_key)
+        .transpose()?
+        .flatten();
     let client_cache = MEDIA_GATEWAY_CLIENT.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = client_cache.lock() {
         if let Some(cached) = guard.as_ref() {
@@ -3116,18 +3149,9 @@ fn build_client(app_handle: &AppHandle, remote_url: &str) -> Result<Client, Stri
         }
     }
 
-    let builder = Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(UPSTREAM_READ_TIMEOUT)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .redirect(crate::network::tls::no_tls_downgrade_redirects())
-        .no_gzip()
-        .no_brotli()
-        .no_zstd()
-        .no_deflate();
     let client = configure_client_builder_with_proxy_key(builder, proxy_key.as_deref())?
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.without_url().to_string())?;
 
     if let Ok(mut guard) = client_cache.lock() {
         *guard = Some(CachedClient {
@@ -3149,149 +3173,99 @@ fn configure_client_builder_with_proxy_key(
     Ok(builder.proxy(proxy))
 }
 
-fn apply_basic_auth(request: RequestBuilder, remote_url: &str) -> RequestBuilder {
-    match lookup_basic_auth(remote_url) {
-        Some((username, password)) => request.basic_auth(username, Some(password)),
-        None => request,
-    }
+fn has_userinfo(url: &Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
-fn lookup_basic_auth(url: &str) -> Option<BasicAuth> {
-    MEDIA_SOURCE_BASIC_AUTH
-        .get()
-        .and_then(|auth_map| auth_map.lock().ok())
-        .and_then(|auth_map| auth_map.get(url).cloned())
+fn url_basic_auth(url: &Url) -> Option<BasicAuth> {
+    if !has_userinfo(url) {
+        return None;
+    }
+    let username = percent_decode_str(url.username())
+        .decode_utf8().ok()?.into_owned();
+    let password = percent_decode_str(url.password().unwrap_or_default())
+        .decode_utf8().ok()?.into_owned();
+    Some((username, password))
+}
+
+fn is_private_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("referer")
 }
 
 fn normalize_headers(headers: &[(String, String)]) -> ProxyHeaders {
     headers
-        .iter()
-        .filter_map(|(name, value)| {
-            let name = name.trim();
-            let value = value.trim();
-            if name.is_empty() || value.is_empty() || !should_forward_registered_header(name) {
-                return None;
-            }
-            Some((name.to_string(), value.to_string()))
-        })
-        .collect()
+    .iter()
+    .filter_map(|(name, value)| {
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() || !should_forward_registered_header(name) {
+            return None;
+        }
+        Some((name.to_string(), value.to_string()))
+    })
+    .collect()
 }
 
 fn should_forward_registered_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "user-agent"
-            | "referer"
-            | "cookie"
-            | "origin"
-            | "accept"
-            | "accept-language"
-            | "sec-fetch-mode"
-            | "sec-fetch-site"
-            | "sec-fetch-dest"
+        | "referer"
+        | "cookie"
+        | "origin"
+        | "accept"
+        | "accept-language"
+        | "sec-fetch-mode"
+        | "sec-fetch-site"
+        | "sec-fetch-dest"
     )
-}
-
-fn apply_headers(mut request: RequestBuilder, remote_url: &str) -> RequestBuilder {
-    let headers = lookup_headers(remote_url);
-    let has_registered_ua = headers
-        .as_ref()
-        .map(|h| h.iter().any(|(n, _)| n.eq_ignore_ascii_case("user-agent")))
-        .unwrap_or(false);
-    if !has_registered_ua {
-        request = request.header(USER_AGENT, HTTP_USER_AGENT);
-    }
-    let Some(headers) = headers else {
-        return request;
-    };
-    for (name, value) in headers {
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            continue;
-        };
-        let Ok(header_value) = HeaderValue::from_str(&value) else {
-            continue;
-        };
-        request = request.header(header_name, header_value);
-    }
-    request
-}
-
-fn lookup_headers(url: &str) -> Option<ProxyHeaders> {
-    MEDIA_SOURCE_HEADERS
-        .get()
-        .and_then(|headers_map| headers_map.lock().ok())
-        .and_then(|headers_map| headers_map.get(url).cloned())
 }
 
 fn should_rewrite_playlist(remote_url: &str, response: &Response) -> bool {
     remote_url.to_ascii_lowercase().contains(".m3u8")
-        || content_type(response).to_ascii_lowercase().contains("mpegurl")
+    || response.url().path().to_ascii_lowercase().ends_with(".m3u8")
+    || content_type(response).to_ascii_lowercase().contains("mpegurl")
 }
 
 fn content_type(response: &Response) -> String {
     response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string()
-}
-
-#[cfg(test)]
-fn rewrite_playlist(
-    base_url: &str,
-    text: &str,
-    inherited_headers: Option<&[(String, String)]>,
-    download_speed_meter: &DownloadSpeedMeterHandle,
-) -> Result<String, String> {
-    rewrite_playlist_for_endpoint(base_url, text, inherited_headers, download_speed_meter, None)
+    .headers()
+    .get(CONTENT_TYPE)
+    .and_then(|value| value.to_str().ok())
+    .unwrap_or("application/octet-stream")
+    .to_string()
 }
 
 fn rewrite_playlist_for_endpoint(
-    base_url: &str,
+    backend: &HttpMediaSourceBackend,
+    base_url: &Url,
     text: &str,
-    inherited_headers: Option<&[(String, String)]>,
-    download_speed_meter: &DownloadSpeedMeterHandle,
-    cast_endpoint: Option<&CastMediaEndpoint>,
 ) -> Result<String, String> {
-    let base = Url::parse(base_url).ok();
     text.lines()
-        .map(|line| {
-            rewrite_playlist_line(
-                base.as_ref(),
-                line,
-                inherited_headers,
-                download_speed_meter,
-                cast_endpoint,
-            )
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(|lines| lines.join("\n"))
+    .map(|line| rewrite_playlist_line(backend, base_url, line))
+    .collect::<Result<Vec<_>, _>>()
+    .map(|lines| lines.join("\n"))
 }
 
 fn rewrite_playlist_line(
-    base: Option<&Url>,
+    backend: &HttpMediaSourceBackend,
+    base: &Url,
     line: &str,
-    inherited_headers: Option<&[(String, String)]>,
-    download_speed_meter: &DownloadSpeedMeterHandle,
-    cast_endpoint: Option<&CastMediaEndpoint>,
 ) -> Result<String, String> {
     if line.trim().is_empty() {
         return Ok(line.to_string());
     }
     if line.starts_with('#') {
-        return rewrite_uri_attributes(base, line, inherited_headers, download_speed_meter, cast_endpoint);
+        return rewrite_uri_attributes(backend, base, line);
     }
-    Ok(rewrite_playlist_url(base, line, inherited_headers, download_speed_meter, cast_endpoint)?
-        .unwrap_or_else(|| line.to_string()))
+    Ok(rewrite_playlist_url(backend, base, line)?
+       .unwrap_or_else(|| line.to_string()))
 }
 
 fn rewrite_uri_attributes(
-    base: Option<&Url>,
+    backend: &HttpMediaSourceBackend,
+    base: &Url,
     line: &str,
-    inherited_headers: Option<&[(String, String)]>,
-    download_speed_meter: &DownloadSpeedMeterHandle,
-    cast_endpoint: Option<&CastMediaEndpoint>,
 ) -> Result<String, String> {
     let mut rewritten = String::with_capacity(line.len());
     let mut rest = line;
@@ -3306,8 +3280,8 @@ fn rewrite_uri_attributes(
         };
         let uri = &uri_start[..end];
         rewritten.push_str(
-            &rewrite_playlist_url(base, uri, inherited_headers, download_speed_meter, cast_endpoint)?
-                .unwrap_or_else(|| uri.to_string()),
+            &rewrite_playlist_url(backend, base, uri)?
+            .unwrap_or_else(|| uri.to_string()),
         );
         rest = &uri_start[end..];
     }
@@ -3316,50 +3290,47 @@ fn rewrite_uri_attributes(
 }
 
 fn rewrite_playlist_url(
-    base: Option<&Url>,
+    backend: &HttpMediaSourceBackend,
+    base: &Url,
     value: &str,
-    inherited_headers: Option<&[(String, String)]>,
-    download_speed_meter: &DownloadSpeedMeterHandle,
-    cast_endpoint: Option<&CastMediaEndpoint>,
 ) -> Result<Option<String>, String> {
-    let Some(resolved) = resolve_playlist_url(base, value) else {
+    let Ok(resolved) = Url::parse(value).or_else(|_| base.join(value)) else {
         return Ok(None);
     };
-    if let Some(headers) = inherited_headers {
-        register_headers(resolved.as_str(), headers);
-    }
     if !matches!(resolved.scheme(), "http" | "https") {
         return Ok(None);
     }
-    if let Some(cast_endpoint) = cast_endpoint {
-        if let Some((username, password)) = lookup_basic_auth(base.map(Url::as_str).unwrap_or_default()) {
-            register_basic_auth(resolved.as_str(), &username, &password);
-        }
-        let origin = resolved.to_string();
+    let uses_own_credentials = has_userinfo(&resolved);
+    let upstream = backend.upstream.hls_child(base, resolved);
+    let mut child = HttpMediaSourceBackend {
+        upstream,
+        available_at: None,
+        download_speed_meter: backend.download_speed_meter.clone(),
+        cast_endpoint: backend.cast_endpoint.clone(),
+    };
+    if let Some(cast_endpoint) = &backend.cast_endpoint {
+        let resource_key = child.upstream.hls_resource_key();
         if let Some(source_id) = cast_media_leases()
             .lock()
             .ok()
-            .and_then(|leases| leases.resource_source(&cast_endpoint.lease_token, &origin))
+            .and_then(|leases| leases.resource_source(&cast_endpoint.lease_token, &resource_key))
         {
             return Ok(Some(format!(
                 "{}/cast/{}/resource/{source_id}",
                 cast_endpoint.public_base_url, cast_endpoint.lease_token,
             )));
         }
-        let source_id = register_media_source(Arc::new(
-            HttpMediaSourceBackend::for_cast_with_download_speed_meter(
-                resolved.to_string(),
-                cast_endpoint.clone(),
-                download_speed_meter.clone(),
-            ),
-        ))
-        .ok_or_else(|| "failed to register cast HLS resource".to_string())?;
+        if uses_own_credentials {
+            child.upstream.credential_scope = Some(uuid::Uuid::new_v4());
+        }
+        let source_id = register_media_source(Arc::new(child))
+            .ok_or_else(|| "failed to register cast HLS resource".to_string())?;
         let registration = cast_media_leases()
             .lock()
             .ok()
             .map(|mut leases| leases.register_resource(
                 &cast_endpoint.lease_token,
-                origin,
+                resource_key,
                 source_id.clone(),
             ))
             .unwrap_or(ResourceRegistration::LeaseUnavailable);
@@ -3386,20 +3357,7 @@ fn rewrite_playlist_url(
             cast_endpoint.public_base_url, cast_endpoint.lease_token,
         )));
     }
-    Ok(create_loopback_media_url_for_source(Arc::new(
-        HttpMediaSourceBackend::with_download_speed_meter(
-            resolved.to_string(),
-            download_speed_meter.clone(),
-        ),
-    )))
-}
-
-fn resolve_playlist_url(base: Option<&Url>, value: &str) -> Option<Url> {
-    if let Ok(url) = Url::parse(value) {
-        Some(url)
-    } else {
-        base?.join(value).ok()
-    }
+    Ok(create_loopback_media_url_for_source(Arc::new(child)))
 }
 
 fn parse_open_ended_range(value: Option<&str>) -> Option<u64> {
@@ -3530,24 +3488,24 @@ fn prefetch_parallel_ranges<F, T>(
     end: u64,
     mut fetch: impl FnMut(ByteRange) -> F,
 ) -> impl Stream<Item = (ByteRange, T)>
-where
+    where
     F: Future<Output = T>,
-{
-    let ranges = std::iter::successors(
-        (start <= end).then(|| ByteRange::chunk(start, end)),
-        move |range| {
-            let next_start = range.end.checked_add(1)?;
-            (next_start <= end).then(|| ByteRange::chunk(next_start, end))
-        },
-    );
-    // buffered counts in-flight and completed-but-unconsumed futures in the same window.
-    stream::iter(ranges)
+    {
+        let ranges = std::iter::successors(
+            (start <= end).then(|| ByteRange::chunk(start, end)),
+            move |range| {
+                let next_start = range.end.checked_add(1)?;
+                (next_start <= end).then(|| ByteRange::chunk(next_start, end))
+            },
+        );
+        // buffered counts in-flight and completed-but-unconsumed futures in the same window.
+        stream::iter(ranges)
         .map(move |range| {
             let future = fetch(range);
             async move { (range, future.await) }
         })
         .buffered(PARALLEL_RANGE_CONNECTIONS)
-}
+    }
 
 fn validate_range_response(
     status: StatusCode,
@@ -3605,22 +3563,15 @@ async fn read_http_chunk(
 
 async fn fetch_validated_range(
     client: &Client,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     range: ByteRange,
     total_size: u64,
     version: &RangeVersion,
 ) -> Result<Response, String> {
-    let request = client
-        .get(remote_url)
-        .header(ACCEPT_ENCODING, "identity")
-        .header(RANGE, format!("bytes={}-{}", range.start, range.end))
-        .header(IF_RANGE, &version.etag);
-    let request = apply_basic_auth(request, remote_url);
-    let request = apply_headers(request, remote_url);
-    let response = request
-        .send()
+    let range_header = format!("bytes={}-{}", range.start, range.end);
+    let response = send_http_request(client, upstream, Some(&range_header), Some(&version.etag))
         .await
-        .map_err(|error| error.without_url().to_string())?;
+        .map_err(HttpRequestError::message)?;
     validate_range_response(response.status(), response.headers(), range, total_size)?;
     version.validate(response.status(), response.url(), response.headers())?;
     Ok(response)
@@ -3628,13 +3579,13 @@ async fn fetch_validated_range(
 
 async fn fetch_range_bytes(
     client: &Client,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     range: ByteRange,
     total_size: u64,
     version: &RangeVersion,
     download_speed_recorder: &DownloadSpeedRecorder,
 ) -> Result<Vec<u8>, String> {
-    let mut response = fetch_validated_range(client, remote_url, range, total_size, version).await?;
+    let mut response = fetch_validated_range(client, upstream, range, total_size, version).await?;
     let expected_len = range.len() as usize;
     let mut bytes = Vec::with_capacity(expected_len);
     while let Some(chunk) = read_http_chunk(&mut response, download_speed_recorder).await? {
@@ -3655,7 +3606,7 @@ async fn fetch_range_bytes(
 async fn stream_parallel_range_response(
     client: &Client,
     stream: &mut TcpStream,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     plan: ParallelRangePlan,
     mut response: Response,
     download_speed_recorder: &DownloadSpeedRecorder,
@@ -3687,14 +3638,14 @@ async fn stream_parallel_range_response(
     if let Some(error) = prefix_error {
         drop(response);
         return recover_http_range(
-            client, stream, remote_url, remaining, plan.total_size, &plan.version,
+            client, stream, upstream, remaining, plan.total_size, &plan.version,
             None, &error, download_speed_recorder,
         ).await;
     }
 
     info!(
         "media gateway: prefetching parallel ranges url={} start={} end={} total={} chunk={} connections={}",
-        redact_url(remote_url),
+        redact_url(upstream.url.as_str()),
         start,
         plan.response_end,
         plan.total_size,
@@ -3705,7 +3656,7 @@ async fn stream_parallel_range_response(
     stream_parallel_ranges(
         client,
         stream,
-        remote_url,
+        upstream,
         remaining,
         plan.total_size,
         &plan.version,
@@ -3718,7 +3669,7 @@ async fn stream_parallel_range_response(
 async fn stream_parallel_ranges(
     client: &Client,
     stream: &mut TcpStream,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     remaining: ByteRange,
     total_size: u64,
     version: &RangeVersion,
@@ -3727,7 +3678,7 @@ async fn stream_parallel_ranges(
 ) -> Result<(), String> {
     let (failed_range, range_error) = {
         let chunks = prefetch_parallel_ranges(remaining.start, remaining.end, |range| {
-            fetch_range_bytes(client, remote_url, range, total_size, version, download_speed_recorder)
+            fetch_range_bytes(client, upstream, range, total_size, version, download_speed_recorder)
         });
         futures_util::pin_mut!(chunks);
         loop {
@@ -3746,7 +3697,7 @@ async fn stream_parallel_ranges(
 
     let remaining = ByteRange { start: failed_range.start, end: remaining.end };
     recover_http_range(
-        client, stream, remote_url, remaining, total_size, version,
+        client, stream, upstream, remaining, total_size, version,
         original_response, &range_error, download_speed_recorder,
     ).await
 }
@@ -3754,7 +3705,7 @@ async fn stream_parallel_ranges(
 async fn recover_http_range(
     client: &Client,
     stream: &mut TcpStream,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     remaining: ByteRange,
     total_size: u64,
     version: &RangeVersion,
@@ -3766,12 +3717,12 @@ async fn recover_http_range(
     // If the origin cannot serve that exact suffix, let the caller close the truncated response.
     debug!(
         "media gateway: resuming response as a single range url={} offset={} error={range_error}",
-        redact_url(remote_url),
+        redact_url(upstream.url.as_str()),
         remaining.start,
     );
     let mut response = match original_response {
         Some(response) => response,
-        None => fetch_validated_range(client, remote_url, remaining, total_size, version)
+        None => fetch_validated_range(client, upstream, remaining, total_size, version)
             .await
             .map_err(|error| format!("parallel range failed: {range_error}; resume failed: {error}"))?,
     };
@@ -3793,7 +3744,7 @@ async fn stream_response(
     client: &Client,
     stream: &mut TcpStream,
     method: &str,
-    remote_url: &str,
+    upstream: &HttpUpstream,
     request_range: Option<&str>,
     mut response: Response,
     download_speed_recorder: &DownloadSpeedRecorder,
@@ -3822,7 +3773,7 @@ async fn stream_response(
     {
         RangeVersion::from_response(response.url(), response.headers()).and_then(|version| {
             parallel_range_plan(
-                remote_url,
+                upstream.url.as_str(),
                 request_range,
                 status,
                 content_length,
@@ -3853,7 +3804,7 @@ async fn stream_response(
         return stream_parallel_range_response(
             client,
             stream,
-            remote_url,
+            upstream,
             plan,
             response,
             download_speed_recorder,
@@ -3922,18 +3873,22 @@ async fn write_response(
 
 #[cfg(test)]
 mod tests {
+    mod blocking_http;
+    mod http_hls;
+
     use super::{
         cast_media_leases, cleanup_expired_cast_media_leases, edl_stream_urls,
         handle_lan_connection_with_context,
         lookup_media_source, media_source_registry, parse_content_range, parse_request,
         infer_media_mime, parse_cast_media_token, parse_cast_media_route, parse_single_byte_range,
-        prefetch_parallel_ranges, register_media_source, retry_after_delay_value,
-        retryable_upstream_status, rewrite_playlist, rewrite_playlist_for_endpoint, revoke_cast_media_session,
+        prefetch_parallel_ranges, register_media_source, retry_after_delay_value, retryable_upstream_status,
+        rewrite_playlist_for_endpoint, revoke_cast_media_session,
         stream_parallel_range_response, stream_parallel_ranges, validate_range_response, ByteRange, CastMediaEndpoint,
         FfmpegByteStream, ParallelRangePlan, ParallelRangeReader, RangeVersion, ResourceRegistration,
         new_download_speed_meter, DownloadSpeedMeter, DownloadSpeedMeterHandle, DownloadSpeedRecorder,
-        LocalFileMediaSourceBackend,
+        HttpMediaSourceBackend, HttpSourceOptions, HttpUpstream, LocalFileMediaSourceBackend,
         MediaSourceBackend,
+        register_loopback_smb_source, smb_media_origin, SmbMediaSourceBackend,
         LOOPBACK_MEDIA_BASE_URL, PARALLEL_RANGE_CHUNK_BYTES, PARALLEL_RANGE_CONNECTIONS,
     };
     use super::lease::CastMediaLease;
@@ -4223,10 +4178,8 @@ mod tests {
                 etag: HeaderValue::from_static("\"v1\""),
             };
             let mut avio = FfmpegByteStream {
-                remote_url: url,
-                headers: Vec::new(),
+                upstream: Arc::new(HttpUpstream::new(version.resolved_url.clone(), HttpSourceOptions::default())),
                 available_at: None,
-                basic_auth: None,
                 client: {
                     crate::network::tls::ensure_rustls_crypto_provider();
                     reqwest::blocking::Client::builder()
@@ -4291,9 +4244,10 @@ mod tests {
             resolved_url: Url::parse(&url).unwrap(),
             etag: HeaderValue::from_static("\"v1\""),
         };
+        let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions::default());
         gateway.write_all(b"a").await.unwrap();
         stream_parallel_ranges(
-            &http, &mut gateway, &url, ByteRange { start: 1, end: 3 }, 4, &version, None, &recorder,
+            &http, &mut gateway, &upstream, ByteRange { start: 1, end: 3 }, 4, &version, None, &recorder,
         ).await.unwrap();
         drop(gateway);
         let mut bytes = Vec::new();
@@ -4303,11 +4257,15 @@ mod tests {
     }
 
     async fn read_origin_request(socket: &mut TcpStream) -> String {
+        read_origin_request_raw(socket).await.to_ascii_lowercase()
+    }
+
+    async fn read_origin_request_raw(socket: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
         let mut request = Vec::new();
         while !request.ends_with(b"\r\n\r\n") {
             request.push(socket.read_u8().await.unwrap());
         }
-        String::from_utf8(request).unwrap().to_ascii_lowercase()
+        String::from_utf8(request).unwrap()
     }
 
     #[tokio::test]
@@ -4348,7 +4306,8 @@ mod tests {
                 content_length: total_size,
                 version: RangeVersion::from_response(response.url(), response.headers()).unwrap(),
             };
-            stream_parallel_range_response(&http, &mut gateway, &url, plan, response, &recorder)
+            let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions::default());
+            stream_parallel_range_response(&http, &mut gateway, &upstream, plan, response, &recorder)
                 .await.unwrap();
             gateway.shutdown().await.unwrap();
         };
@@ -4426,7 +4385,8 @@ mod tests {
             content_length: 6,
             version: RangeVersion::from_response(response.url(), response.headers()).unwrap(),
         };
-        let result = stream_parallel_range_response(&http, &mut gateway, &url, plan, response, &recorder)
+        let upstream = HttpUpstream::new(Url::parse(&url).unwrap(), HttpSourceOptions::default());
+        let result = stream_parallel_range_response(&http, &mut gateway, &upstream, plan, response, &recorder)
             .await;
         drop(gateway);
         let mut bytes = Vec::new();
@@ -4551,14 +4511,13 @@ mod tests {
     fn hls_rewrite_keeps_relative_segments_and_key_uris_behind_tokens() {
         LOOPBACK_MEDIA_BASE_URL
             .get_or_init(|| "http://127.0.0.1:39001".to_string());
-        let meter = Arc::new(Mutex::new(DownloadSpeedMeter::default()));
-        let playlist = rewrite_playlist(
-            "https://media.example.test/live/master.m3u8",
+        let base = Url::parse("https://media.example.test/live/master.m3u8").unwrap();
+        let backend = HttpMediaSourceBackend::new(base.clone(), HttpSourceOptions::default());
+        let playlist = rewrite_playlist_for_endpoint(
+            &backend,
+            &base,
             "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/session.key\"\nsegments/0001.ts",
-            Some(&[("Referer".to_string(), "https://app.example.test/".to_string())]),
-            &meter,
-        );
-        let playlist = playlist.unwrap();
+        ).unwrap();
         let rewritten = playlist.lines().collect::<Vec<_>>();
         let key_url = rewritten[1]
             .split("URI=\"")
@@ -4602,23 +4561,11 @@ mod tests {
             public_base_url: "http://192.0.2.10:39002".to_string(),
             lease_token: lease_token.clone(),
         };
-        let meter = Arc::new(Mutex::new(DownloadSpeedMeter::default()));
-        let playlist = rewrite_playlist_for_endpoint(
-            "https://media.example.test/live/master.m3u8",
-            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/session.key\"\nsegments/0001.ts",
-            Some(&[("Referer".to_string(), "https://app.example.test/".to_string())]),
-            &meter,
-            Some(&endpoint),
-        )
-        .unwrap();
-        let repeated = rewrite_playlist_for_endpoint(
-            "https://media.example.test/live/master.m3u8",
-            "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/session.key\"\nsegments/0001.ts",
-            Some(&[("Referer".to_string(), "https://app.example.test/".to_string())]),
-            &meter,
-            Some(&endpoint),
-        )
-        .unwrap();
+        let base = Url::parse("https://media.example.test/live/master.m3u8").unwrap();
+        let backend = HttpMediaSourceBackend::for_cast(base.clone(), endpoint, HttpSourceOptions::default());
+        let manifest = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"keys/session.key\"\nsegments/0001.ts";
+        let playlist = rewrite_playlist_for_endpoint(&backend, &base, manifest).unwrap();
+        let repeated = rewrite_playlist_for_endpoint(&backend, &base, manifest).unwrap();
         assert_eq!(playlist, repeated);
         let rewritten = playlist.lines().collect::<Vec<_>>();
         let key_url = rewritten[1]
@@ -4714,7 +4661,7 @@ mod tests {
 
         assert_eq!(
             registry
-                .find_token_by_origin("https://example.test/a.mp4")
+                .find_token_matching(|backend| backend.origin() == "https://example.test/a.mp4")
                 .as_deref(),
             Some("token-a")
         );
@@ -4724,6 +4671,44 @@ mod tests {
         registry.entries.get_mut("token-a").unwrap().last_access = now - MEDIA_SOURCE_IDLE_TIMEOUT - Duration::from_secs(1);
         registry.cleanup_idle(now);
         assert!(registry.get("token-a").is_none());
+    }
+
+    #[test]
+    fn loopback_smb_reuses_only_matching_credentials_and_excludes_cast_backends() {
+        let origin = "smb://nas.test/share/file.mkv";
+        let authenticated = "smb://fixture:secret@nas.test/share/file.mkv";
+        let mut registry = MediaSourceRegistry::new();
+        registry.insert(
+            "cast-token".to_string(),
+            Arc::new(SmbMediaSourceBackend::new(
+                origin.to_string(),
+                authenticated.to_string(),
+                false,
+            )),
+        );
+
+        let mut tokens = std::collections::HashSet::new();
+        for open_url in [
+            authenticated,
+            origin,
+            "smb://fixture:new-secret@nas.test/share/file.mkv",
+            "smb://other:secret@nas.test/share/file.mkv",
+            "smb://fixture:@nas.test/share/file.mkv",
+        ] {
+            let safe_origin = smb_media_origin(open_url).unwrap();
+            assert_eq!(safe_origin, origin);
+            let token = register_loopback_smb_source(&mut registry, safe_origin.clone(), open_url);
+            assert_ne!(token, "cast-token");
+            assert!(tokens.insert(token.clone()));
+            assert_eq!(registry.get(&token).unwrap().origin(), origin);
+            assert_eq!(
+                register_loopback_smb_source(&mut registry, safe_origin, open_url),
+                token,
+            );
+        }
+        for token in tokens {
+            assert!(registry.get(&token).is_some());
+        }
     }
 
     #[test]

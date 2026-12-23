@@ -1,10 +1,11 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import type { NetworkFileRow, NetworkPlayRequest } from "../types/network";
+import type { NetworkConnection, NetworkFileRow, NetworkPlayRequest } from "../types/network";
 import {
     NETWORK_START_AT_ROOT_SETTING_LABEL,
     SETTINGS_UPDATED_EVENT,
 } from "../mock/settings";
 import { useNetworkConnections } from "./useNetworkConnections";
+import { useNetworkReachability } from "./useNetworkReachability";
 import {
     useNetworkBrowser,
     type NetworkSortDirection,
@@ -15,11 +16,15 @@ import {
     loadUiState as loadUiStateStore,
 } from "./useUiStateStore";
 
+const connectionSortModes = ["newest", "online", "name:asc", "name:desc"] as const;
+type ConnectionSortMode = (typeof connectionSortModes)[number];
+
 type StoredNetworkState = {
     selectedConnection?: string;
     path?: string;
     sortField?: NetworkSortField;
     sortDirection?: NetworkSortDirection;
+    connectionSortMode?: ConnectionSortMode | "default";
 };
 
 type StoredSettingGroups = Array<{
@@ -44,37 +49,81 @@ const isSettingEnabled = (
     label: string,
 ): boolean =>
     groups
-        ?.flatMap((group) => group.items)
-        .find((item) => item.label === label)
-        ?.value === "On";
+    ?.flatMap((group) => group.items)
+    .find((item) => item.label === label)
+    ?.value === "On";
 
-export const useNetworkPanel = () => {
+export const useNetworkPanel = (isVisible: () => boolean) => {
     const {
         connections,
+        probeConnections,
+        discoveryRevision,
         selectedConnectionId,
         selectedConnection,
+        setEditingConnectionId,
         loadConnections,
         createConnection,
         saveSelectedConnection,
         deleteSelectedConnection,
-        discoverConnections,
+        discoverConnections: onDiscoverConnections,
     } = useNetworkConnections();
     const browser = useNetworkBrowser(selectedConnectionId, selectedConnection);
     const viewMode = ref<NetworkPanelViewMode>("connections");
+    const { onlineConnectionIds } = useNetworkReachability(
+        probeConnections,
+        discoveryRevision,
+        () => isVisible() && viewMode.value === "connections",
+    );
+    const connectionSortPreference = ref<ConnectionSortMode>();
+    const connectionSortMode = computed(() => connectionSortPreference.value ?? "online");
+    const setConnectionSortMode = (value: string) => {
+        const storedMode = value === "default" ? "newest" : value;
+        const mode = connectionSortModes.find((option) => option === storedMode);
+        if (mode) connectionSortPreference.value = mode;
+    };
+    const sortedNetworkConnections = computed(() => {
+        const mode = connectionSortMode.value;
+        const sorted = [...connections.value];
+        if (mode === "newest") {
+            return sorted.reverse().sort((left, right) => {
+                if (left.addedOrder == null || right.addedOrder == null) {
+                    return Number(left.addedOrder == null) - Number(right.addedOrder == null);
+                }
+                return right.addedOrder - left.addedOrder || left.id.localeCompare(right.id);
+            });
+        }
+        if (mode === "online") {
+            const onlineIds = onlineConnectionIds.value;
+            return sorted.sort((left, right) =>
+                Number(onlineIds.has(right.id)) - Number(onlineIds.has(left.id)),
+                              );
+        }
+
+        const direction = mode === "name:asc" ? 1 : -1;
+        return sorted.sort((left, right) =>
+            direction *
+            left.label.localeCompare(right.label, undefined, {
+                sensitivity: "base",
+                numeric: true,
+            }),
+                          );
+    });
     const hasConnected = ref(false);
+    let browserVisit = 0;
     const shouldStartAtRoot = ref(false);
     const activeConnectionLabel = computed(
         () => selectedConnection.value?.label || "Network",
     );
     const connectionStatus = computed(() =>
         browser.errorMessage.value
-            ? "Error"
-            : hasConnected.value
-              ? "Connected"
-              : "Idle",
-    );
+        ? "Error"
+        : hasConnected.value
+        ? "Connected"
+        : "Idle",
+                                     );
 
     const uiStateSaver = createDebouncedUiStateSaver(300);
+    let hasRestoredUiState = false;
 
     const toErrorMessage = (error: unknown, fallback: string) => {
         if (error instanceof Error && error.message) return error.message;
@@ -83,6 +132,7 @@ export const useNetworkPanel = () => {
     };
 
     const saveUiState = () => {
+        if (!hasRestoredUiState) return;
         const protocol = selectedConnection.value?.protocol?.toLowerCase() ?? "webdav";
         const isDlna = protocol === "http-dlna" || protocol === "dlna";
         uiStateSaver.saveDebounced({
@@ -91,6 +141,7 @@ export const useNetworkPanel = () => {
                 path: isDlna ? "0" : browser.networkPath.value,
                 sortField: browser.sortField.value,
                 sortDirection: browser.sortDirection.value,
+                connectionSortMode: connectionSortPreference.value,
             },
         });
     };
@@ -109,10 +160,13 @@ export const useNetworkPanel = () => {
 
     const loadStoredUiState = async () => {
         const stored = await loadUiStateStore<
-            { network?: StoredNetworkState } & StoredSettingsState
-        >();
+        { network?: StoredNetworkState } & StoredSettingsState
+            >();
         applySettingsGroups(stored?.settings?.groups);
         const network = stored?.network;
+        if (connectionSortPreference.value === undefined && network?.connectionSortMode) {
+            setConnectionSortMode(network.connectionSortMode);
+        }
         if (network?.selectedConnection) {
             selectedConnectionId.value = network.selectedConnection;
         }
@@ -120,8 +174,8 @@ export const useNetworkPanel = () => {
             browser.networkPath.value = shouldStartAtRoot.value
                 ? getRootPathForSelectedConnection()
                 : selectedConnection.value?.protocol === "http-dlna"
-                  ? "0"
-                  : browser.normalizePath(network.path);
+                ? "0"
+                : browser.normalizePath(network.path);
         }
         if (network?.sortField === "name" || network?.sortField === "added") {
             browser.sortField.value = network.sortField;
@@ -137,11 +191,19 @@ export const useNetworkPanel = () => {
     };
 
     const onConnect = async () => {
+        const visit = browserVisit;
+        const connectionId = selectedConnectionId.value;
+        const isCurrentVisit = () =>
+            viewMode.value === "browser" &&
+            browserVisit === visit &&
+            selectedConnectionId.value === connectionId;
         try {
             await saveSelectedConnection();
-            await browser.connect();
-            hasConnected.value = true;
+            if (isCurrentVisit() && (await browser.connect())) {
+                hasConnected.value = true;
+            }
         } catch (error) {
+            if (!isCurrentVisit()) return;
             hasConnected.value = false;
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -156,11 +218,13 @@ export const useNetworkPanel = () => {
         }
         const connection = selectedConnection.value;
         if (!connection) return;
+        browserVisit += 1;
+        browser.cancelBrowse();
         browser.networkPath.value = shouldStartAtRoot.value
             ? getRootPathForSelectedConnection()
             : connection.protocol === "http-dlna"
-              ? "0"
-              : browser.normalizePath(connection.defaultPath || "/");
+            ? "0"
+            : browser.normalizePath(connection.defaultPath || "/");
         viewMode.value = "browser";
         await onConnect();
     };
@@ -168,8 +232,9 @@ export const useNetworkPanel = () => {
     const resetBrowserToRootWhenVisible = async () => {
         if (!shouldStartAtRoot.value) return;
         if (viewMode.value !== "browser") return;
+        browser.clearReturnTarget();
         const rootPath = getRootPathForSelectedConnection();
-        if (!hasConnected.value) {
+        if (!hasConnected.value && !browser.isLoading.value) {
             browser.networkPath.value = rootPath;
             return;
         }
@@ -177,8 +242,9 @@ export const useNetworkPanel = () => {
             return;
         }
         try {
-            await openDirectory(rootPath, { rememberPath: false });
-            hasConnected.value = true;
+            if (await openDirectory(rootPath, { rememberPath: false })) {
+                hasConnected.value = true;
+            }
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -188,13 +254,14 @@ export const useNetworkPanel = () => {
     };
 
     const onBackToConnections = () => {
+        browserVisit += 1;
+        browser.cancelBrowse();
         viewMode.value = "connections";
     };
 
     const onRefresh = async () => {
         try {
-            await browser.refresh();
-            hasConnected.value = true;
+            if (await browser.refresh()) hasConnected.value = true;
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -212,21 +279,22 @@ export const useNetworkPanel = () => {
         saveUiState();
     };
 
-    const onSaveConnection = async () => {
+    const onSaveConnection = async (updated?: NetworkConnection) => {
         try {
-            await saveSelectedConnection();
+            await saveSelectedConnection(updated);
             browser.errorMessage.value = "";
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
                 "Failed to save connection",
             );
+            throw error;
         }
     };
 
     const onCreateConnection = (protocol = "webdav") => {
-        createConnection(protocol);
-        viewMode.value = "connections";
+        onBackToConnections();
+        return createConnection(protocol);
     };
 
     const onDeleteConnection = async () => {
@@ -235,7 +303,7 @@ export const useNetworkPanel = () => {
             browser.currentFiles.value = [];
             browser.errorMessage.value = "";
             hasConnected.value = false;
-            viewMode.value = "connections";
+            onBackToConnections();
         } catch (error) {
             browser.errorMessage.value = toErrorMessage(
                 error,
@@ -244,25 +312,27 @@ export const useNetworkPanel = () => {
         }
     };
 
-    const onDiscoverConnections = async () => {
-        await discoverConnections();
-    };
-
     const openEntry = async (entry: NetworkFileRow) => {
         if (entry.type !== "DIR") return;
         await openDirectory(entry.path);
     };
 
     const onBrowsePath = async (path: string) => {
-        await openDirectory(path);
+        await openDirectory(path, { revealDepartedFolder: true });
     };
 
     const openDirectory = async (
         path: string,
-        { rememberPath = true }: { rememberPath?: boolean } = {},
+        {
+            rememberPath = true,
+            revealDepartedFolder = false,
+        }: {
+            rememberPath?: boolean;
+            revealDepartedFolder?: boolean;
+        } = {},
     ) => {
-        await browser.openDirectory(path);
-        if (!rememberPath) return;
+        const applied = await browser.openDirectory(path, { revealDepartedFolder });
+        if (!applied || !rememberPath) return applied;
         const connection = selectedConnection.value;
         if (connection) {
             connection.defaultPath = browser.networkPath.value;
@@ -270,6 +340,7 @@ export const useNetworkPanel = () => {
         // `defaultPath` is the shared last-opened directory for this connection.
         // Persist it after a successful browse so remote clients can resume here too.
         await saveSelectedConnection();
+        return true;
     };
 
     const buildPlayRequest = (entry: NetworkFileRow): NetworkPlayRequest => {
@@ -283,7 +354,13 @@ export const useNetworkPanel = () => {
     };
 
     watch(
-        [selectedConnectionId, browser.networkPath, browser.sortField, browser.sortDirection],
+        [
+            selectedConnectionId,
+            browser.networkPath,
+            browser.sortField,
+            browser.sortDirection,
+            connectionSortPreference,
+        ],
         saveUiState,
     );
 
@@ -310,8 +387,14 @@ export const useNetworkPanel = () => {
         if (typeof window !== "undefined") {
             window.addEventListener(SETTINGS_UPDATED_EVENT, onSettingsUpdated);
         }
-        await loadConnections();
+        try {
+            await loadConnections();
+        } catch {
+            // Preferences and device discovery are available without saved connections.
+        }
         await loadStoredUiState();
+        hasRestoredUiState = true;
+        saveUiState();
         try {
             await onDiscoverConnections();
         } catch {
@@ -331,16 +414,24 @@ export const useNetworkPanel = () => {
         viewMode,
         activeConnectionLabel,
         networkConnections: connections,
+        sortedNetworkConnections,
+        onlineConnectionIds,
+        connectionSortMode,
+        setConnectionSortMode,
         selectedConnection: selectedConnectionId,
         selectedConnectionConfig: selectedConnection,
+        setEditingConnectionId,
         networkEntries: browser.networkEntries,
         networkSortField: browser.sortField,
         networkSortDirection: browser.sortDirection,
         setNetworkSort,
         pathCrumbs: browser.pathCrumbs,
         parentPath: browser.parentPath,
+        returnTargetPath: browser.returnTargetPath,
+        clearReturnTarget: browser.clearReturnTarget,
         networkPath: browser.networkPath,
         isLoading: browser.isLoading,
+        isRefreshing: browser.isRefreshing,
         connectionStatus,
         errorMessage: browser.errorMessage,
         hasFiles: browser.hasFiles,
