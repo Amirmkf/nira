@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
 import PlayerControls from "./components/PlayerControls.vue";
 import PlayerHeader from "./components/PlayerHeader.vue";
@@ -25,6 +25,7 @@ import { useManualWindowStatePersistence } from "./composables/useManualWindowSt
 import { usePlaybackOverlays } from "./composables/usePlaybackOverlays";
 import { usePlaylistDrawerUi } from "./composables/usePlaylistDrawerUi";
 import { useUpdateNotePrompt } from "./composables/useUpdateNotePrompt";
+import { useUpdateSection } from "./composables/settings-sections";
 import { useWindowDragRegion } from "./composables/useWindowDragRegion";
 import { useMediaInfo } from "./composables/useMediaInfo";
 import { usePlaylistEntriesWithProgress } from "./composables/usePlaylistEntriesWithProgress";
@@ -447,6 +448,14 @@ const {
     clearNavSelectionDuringLoad,
     settingsPanelId: "settings",
 });
+const updateSection = useUpdateSection();
+onMounted(() => {
+    void updateSection.loadUpdateAvailability();
+    void updateSection.setupUpdateAvailabilityListener();
+});
+onBeforeUnmount(() => {
+    updateSection.dispose();
+});
 const {
     onAppMouseDownCapture: onWindowDragMouseDownCapture,
     onAppTouchStartCapture: onWindowDragTouchStartCapture,
@@ -662,6 +671,8 @@ useAppStartupBindings({
             :nav-active-panel="sideNavActivePanel"
             :is-playlist-open="isPlaylistOpen"
             :sidebar-theme="sidebarTheme"
+            :has-available-update="updateSection.hasAvailableUpdate.value"
+            :available-update-version="updateSection.availableUpdateVersion.value"
             @navigate="onSideNavNavigate"
             @open-file-picker="requestOpenFilePicker"
             @toggle-playlist="togglePlaylist"

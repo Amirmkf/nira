@@ -4,6 +4,7 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
+import { isTauriRuntime } from "../../utils/tauriRuntime";
 import {
     getSettingsLocale,
     translateSettingsText,
@@ -36,6 +37,10 @@ const isUpdateBusyPhase = (phase: UpdateButtonPhase): boolean =>
 let cachedAvailableUpdateVersion: string | null = null;
 let cachedAvailableUpdateResource: Update | null = null;
 let updateWorkflowPromise: Promise<void> | null = null;
+let resolveAvailableUpdatePromise: Promise<void> | null = null;
+let sharedUnlistenUpdateAvailable: UnlistenFn | null = null;
+let sharedListenerSetupPromise: Promise<void> | null = null;
+let sharedListenerRefCount = 0;
 
 const sharedHasAvailableUpdate = ref(false);
 const sharedAvailableUpdateVersion = ref<string | null>(cachedAvailableUpdateVersion);
@@ -56,7 +61,7 @@ export const useUpdateSection = () => {
     const updateLastProgressAtMs = sharedUpdateLastProgressAtMs;
     const updateLastProgressBytes = sharedUpdateLastProgressBytes;
 
-    let unlistenUpdateAvailable: UnlistenFn | null = null;
+    let hasAcquiredSharedListener = false;
 
     const closeUpdateResource = async (update: Update | null) => {
         if (!update) return;
@@ -84,6 +89,7 @@ export const useUpdateSection = () => {
     };
 
     const loadUpdateAvailability = async () => {
+        if (!isTauriRuntime()) return;
         try {
             hasAvailableUpdate.value = await invoke<boolean>("has_available_update");
             if (hasAvailableUpdate.value) {
@@ -100,36 +106,67 @@ export const useUpdateSection = () => {
     };
 
     const resolveAvailableUpdateVersion = async () => {
-        try {
-            const update = await check();
-            await setAvailableUpdateResource(update);
-        } catch {
-            // Keep last known availability when refresh check fails.
+        if (!isTauriRuntime()) return;
+        if (resolveAvailableUpdatePromise) {
+            await resolveAvailableUpdatePromise;
+            return;
         }
+        resolveAvailableUpdatePromise = (async () => {
+            try {
+                const update = await check();
+                await setAvailableUpdateResource(update);
+            } catch {
+                // Keep last known availability when refresh check fails.
+            } finally {
+                resolveAvailableUpdatePromise = null;
+            }
+        })();
+        await resolveAvailableUpdatePromise;
     };
 
     const setupUpdateAvailabilityListener = async () => {
-        try {
-            unlistenUpdateAvailable = await listen<boolean>(
-                "nira-update-available",
-                (event) => {
-                    hasAvailableUpdate.value = event.payload === true;
-                    if (hasAvailableUpdate.value) {
-                        availableUpdateVersion.value = cachedAvailableUpdateVersion;
-                        if (!cachedAvailableUpdateVersion || !cachedAvailableUpdateResource) {
-                            void resolveAvailableUpdateVersion();
-                        }
-                    } else {
-                        void setAvailableUpdateResource(null);
-                    }
-                    if (!hasAvailableUpdate.value && !isUpdateBusyPhase(updateButtonPhase.value)) {
-                        updateButtonPhase.value = "idle";
-                    }
-                },
-            );
-        } catch {
-            unlistenUpdateAvailable = null;
+        if (!isTauriRuntime()) return;
+        if (!hasAcquiredSharedListener) {
+            hasAcquiredSharedListener = true;
+            sharedListenerRefCount += 1;
         }
+        if (sharedUnlistenUpdateAvailable) return;
+        if (sharedListenerSetupPromise) {
+            await sharedListenerSetupPromise;
+            return;
+        }
+        sharedListenerSetupPromise = (async () => {
+            try {
+                const unlisten = await listen<boolean>(
+                    "nira-update-available",
+                    (event) => {
+                        hasAvailableUpdate.value = event.payload === true;
+                        if (hasAvailableUpdate.value) {
+                            availableUpdateVersion.value = cachedAvailableUpdateVersion;
+                            if (!cachedAvailableUpdateVersion || !cachedAvailableUpdateResource) {
+                                void resolveAvailableUpdateVersion();
+                            }
+                        } else {
+                            void setAvailableUpdateResource(null);
+                        }
+                        if (!hasAvailableUpdate.value && !isUpdateBusyPhase(updateButtonPhase.value)) {
+                            updateButtonPhase.value = "idle";
+                        }
+                    },
+                );
+                if (sharedListenerRefCount <= 0) {
+                    unlisten();
+                    sharedUnlistenUpdateAvailable = null;
+                } else {
+                    sharedUnlistenUpdateAvailable = unlisten;
+                }
+            } catch {
+                sharedUnlistenUpdateAvailable = null;
+            } finally {
+                sharedListenerSetupPromise = null;
+            }
+        })();
+        await sharedListenerSetupPromise;
     };
 
     const shouldShowUpdateButton = computed(
@@ -386,8 +423,13 @@ export const useUpdateSection = () => {
     };
 
     const dispose = () => {
-        unlistenUpdateAvailable?.();
-        unlistenUpdateAvailable = null;
+        if (!hasAcquiredSharedListener) return;
+        hasAcquiredSharedListener = false;
+        sharedListenerRefCount = Math.max(0, sharedListenerRefCount - 1);
+        if (sharedListenerRefCount === 0) {
+            sharedUnlistenUpdateAvailable?.();
+            sharedUnlistenUpdateAvailable = null;
+        }
     };
 
     return {

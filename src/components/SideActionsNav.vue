@@ -15,10 +15,14 @@ const props = withDefaults(
         navActivePanel: SideActionId | null;
         isPlaylistOpen?: boolean;
         sidebarTheme?: SidebarTheme;
+        hasAvailableUpdate?: boolean;
+        availableUpdateVersion?: string | null;
     }>(),
     {
         isPlaylistOpen: false,
         sidebarTheme: "docked",
+        hasAvailableUpdate: false,
+        availableUpdateVersion: null,
     },
 );
 
@@ -60,6 +64,16 @@ const sidebarThemeButtonTitle = computed(
         `Sidebar Theme: ${currentSidebarThemeLabel.value} (Switch to ${nextSidebarThemeLabel.value})`,
 );
 
+const navItemLabel = (item: { id: SideActionId; label: string }) => {
+    if (item.id !== "settings" || !props.hasAvailableUpdate) {
+        return item.label;
+    }
+    const version = props.availableUpdateVersion?.trim();
+    return version
+        ? `${item.label} — Version ${version} is available!`
+        : `${item.label} — New version is available!`;
+};
+
 const onNavigate = (panel: SideActionId) => {
     emit("navigate", panel);
 };
@@ -96,8 +110,8 @@ const onNavigate = (panel: SideActionId) => {
                 class="side-actions__btn"
                 :class="{ 'side-actions__btn--active': navActivePanel === item.id }"
                 type="button"
-                :title="item.label"
-                :aria-label="item.label"
+                :title="navItemLabel(item)"
+                :aria-label="navItemLabel(item)"
                 :aria-current="navActivePanel === item.id ? 'page' : undefined"
                 @click="onNavigate(item.id)"
             >
@@ -160,9 +174,21 @@ const onNavigate = (panel: SideActionId) => {
                             <circle cx="12" cy="12" r="3" />
                         </g>
                     </svg>
+                    <span
+                        v-if="item.id === 'settings' && props.hasAvailableUpdate"
+                        class="side-actions__update-dot"
+                        aria-hidden="true"
+                    ></span>
                 </span>
                 <span v-if="showWordmarkAndLabels" class="side-actions__label">
                     {{ item.label }}
+                </span>
+                <span
+                    v-if="showWordmarkAndLabels && item.id === 'settings' && props.hasAvailableUpdate"
+                    class="side-actions__update-badge"
+                    aria-hidden="true"
+                >
+                    Update
                 </span>
             </button>
         </div>
@@ -581,6 +607,45 @@ const onNavigate = (panel: SideActionId) => {
     display: grid;
     place-items: center;
     flex: 0 0 auto;
+    position: relative;
+}
+
+.side-actions__update-dot {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--nira-gold);
+    border: 1.5px solid var(--surface-elevated);
+    pointer-events: none;
+}
+
+.side-actions__btn--active .side-actions__update-dot {
+    border-color: var(--accent-primary);
+}
+
+.side-actions__update-badge {
+    margin-left: auto;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    line-height: 1.2;
+    color: var(--nira-gold);
+    background: var(--nira-gold-soft);
+    border: 1px solid var(--nira-gold-border);
+    flex: 0 0 auto;
+}
+
+.side-actions__btn--active .side-actions__update-badge {
+    color: #111113;
+    background: var(--nira-gold);
+    border-color: transparent;
 }
 
 .side-actions__icon {
@@ -632,7 +697,8 @@ const onNavigate = (panel: SideActionId) => {
 
     .side-actions__wordmark,
     .side-actions__section-label,
-    .side-actions__label {
+    .side-actions__label,
+    .side-actions__update-badge {
         display: none;
     }
 
@@ -657,7 +723,8 @@ const onNavigate = (panel: SideActionId) => {
 
 :root[data-platform="android"] .side-actions--docked .side-actions__wordmark,
 :root[data-platform="android"] .side-actions--docked .side-actions__section-label,
-:root[data-platform="android"] .side-actions--docked .side-actions__label {
+:root[data-platform="android"] .side-actions--docked .side-actions__label,
+:root[data-platform="android"] .side-actions--docked .side-actions__update-badge {
     display: none;
 }
 
