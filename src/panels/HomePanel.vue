@@ -280,6 +280,22 @@ const filteredItems = computed(() => {
     });
 });
 
+const renderLimit = ref(60);
+const mountedCardIds = ref<Set<string>>(new Set());
+
+watch(filteredItems, () => {
+    renderLimit.value = 60;
+    mountedCardIds.value = new Set();
+});
+
+const visibleFilteredItems = computed(() =>
+    filteredItems.value.slice(0, renderLimit.value),
+);
+
+const hasMoreFilteredItems = computed(
+    () => renderLimit.value < filteredItems.value.length,
+);
+
 const selectedLocation = computed(
     () =>
         (selectedLocationId.value
@@ -302,6 +318,7 @@ const rootLocationsFiltered = computed(() => {
 });
 
 const locationScopedItems = computed(() => {
+    if (activeTab.value !== "folders") return [];
     if (!selectedLocationId.value) return [];
     const query = normalizedQuery.value;
     return items.value.filter((item) => {
@@ -316,6 +333,9 @@ const locationScopedItems = computed(() => {
 });
 
 const currentFolderChildren = computed(() => {
+    if (activeTab.value !== "folders") {
+        return { subfolders: [], files: [] };
+    }
     if (!selectedLocationId.value) {
         return {
             subfolders: [] as Array<{
@@ -385,6 +405,7 @@ const currentFolderChildren = computed(() => {
 });
 
 const currentFolderPlayablePaths = computed(() => {
+    if (activeTab.value !== "folders") return [];
     if (!selectedLocationId.value) return [];
     const prefix = currentRelativeFolder.value;
     const matching = locationScopedItems.value
@@ -630,8 +651,108 @@ const vThumbObserve: Directive<HTMLElement, ThumbnailRequest | null> = {
     },
 };
 
+const observedCardMounts = new WeakMap<Element, string>();
+const cardMountObserver =
+    typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver(
+              (entries, observer) => {
+                  for (const entry of entries) {
+                      if (!entry.isIntersecting) continue;
+                      const id = observedCardMounts.get(entry.target);
+                      if (id) {
+                          const next = new Set(mountedCardIds.value);
+                          next.add(id);
+                          mountedCardIds.value = next;
+                      }
+                      observer.unobserve(entry.target);
+                      observedCardMounts.delete(entry.target);
+                  }
+              },
+              { rootMargin: "200px 0px" },
+          )
+        : null;
+
+const vCardMount: Directive<HTMLElement, string | null> = {
+    mounted(el, binding) {
+        const id = binding.value;
+        if (!id) return;
+        if (!cardMountObserver) {
+            const next = new Set(mountedCardIds.value);
+            next.add(id);
+            mountedCardIds.value = next;
+            return;
+        }
+        observedCardMounts.set(el, id);
+        cardMountObserver.observe(el);
+    },
+    updated(el, binding) {
+        const id = binding.value;
+        if (!id) {
+            cardMountObserver?.unobserve(el);
+            observedCardMounts.delete(el);
+            return;
+        }
+        if (mountedCardIds.value.has(id)) {
+            cardMountObserver?.unobserve(el);
+            observedCardMounts.delete(el);
+            return;
+        }
+        const prev = observedCardMounts.get(el);
+        if (prev === id) return;
+        if (prev) {
+            cardMountObserver?.unobserve(el);
+            observedCardMounts.delete(el);
+        }
+        if (!cardMountObserver) {
+            const next = new Set(mountedCardIds.value);
+            next.add(id);
+            mountedCardIds.value = next;
+            return;
+        }
+        observedCardMounts.set(el, id);
+        cardMountObserver.observe(el);
+    },
+    unmounted(el) {
+        cardMountObserver?.unobserve(el);
+        observedCardMounts.delete(el);
+    },
+};
+
+const loadMoreObserver =
+    typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver(
+              (entries) => {
+                  for (const entry of entries) {
+                      if (!entry.isIntersecting) continue;
+                      if (hasMoreFilteredItems.value) {
+                          renderLimit.value = Math.min(
+                              renderLimit.value + 60,
+                              filteredItems.value.length,
+                          );
+                      }
+                  }
+              },
+              { rootMargin: "400px 0px" },
+          )
+        : null;
+
+const vLoadMoreSentinel: Directive<HTMLElement, null> = {
+    mounted(el) {
+        if (!loadMoreObserver) {
+            renderLimit.value = filteredItems.value.length;
+            return;
+        }
+        loadMoreObserver.observe(el);
+    },
+    unmounted(el) {
+        loadMoreObserver?.unobserve(el);
+    },
+};
+
 onBeforeUnmount(() => {
     thumbObserver?.disconnect();
+    cardMountObserver?.disconnect();
+    loadMoreObserver?.disconnect();
 });
 
 const hasLocations = computed(() => locations.value.length > 0);
@@ -1054,13 +1175,14 @@ const sourceFilterOptions: Array<{
 
                 <div v-else class="home-grid">
                     <div
-                        v-for="item in filteredItems"
+                        v-for="item in visibleFilteredItems"
                         :key="item.id"
                         v-thumb-observe="{
                             playbackKey: item.playbackKey,
                             modifiedAt: item.modifiedAt,
                             mediaKind: item.mediaKind,
                         }"
+                        v-card-mount="item.id"
                         class="home-media-card"
                         role="button"
                         tabindex="0"
@@ -1068,6 +1190,7 @@ const sourceFilterOptions: Array<{
                         @keydown.enter="emit('play-library-item', item)"
                         @keydown.space.prevent="emit('play-library-item', item)"
                     >
+                        <template v-if="mountedCardIds.has(item.id)">
                         <div
                             class="home-media-card__poster"
                             :style="{
@@ -1229,7 +1352,19 @@ const sourceFilterOptions: Array<{
                                 {{ getItemFolderLabel(item) }}
                             </div>
                         </div>
+                        </template>
+                        <div
+                            v-else
+                            class="home-media-card__placeholder"
+                            aria-hidden="true"
+                        ></div>
                     </div>
+                    <div
+                        v-if="hasMoreFilteredItems"
+                        v-load-more-sentinel
+                        class="home-grid__sentinel"
+                        aria-hidden="true"
+                    ></div>
                 </div>
             </template>
 
@@ -2165,7 +2300,20 @@ const sourceFilterOptions: Array<{
     gap: 14px;
 }
 
+.home-media-card__placeholder {
+    aspect-ratio: 16 / 10;
+    border-radius: 10px;
+    background: var(--surface-subtle);
+}
+
+.home-grid__sentinel {
+    grid-column: 1 / -1;
+    height: 1px;
+}
+
 .home-media-card {
+    content-visibility: auto;
+    contain-intrinsic-size: 0 260px;
     display: flex;
     flex-direction: column;
     padding: 0;
