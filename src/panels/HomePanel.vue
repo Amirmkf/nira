@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { computed, type Directive, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, type Directive, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import MediaLocationsModal from "../components/MediaLocationsModal.vue";
+import {
+    getHomeViewScrollKey,
+    useBrowseLocationState,
+} from "../composables/useBrowseLocationState";
+import { useHomeTour } from "../composables/useHomeTour";
 import { useMediaLibrary } from "../composables/useMediaLibrary";
 import {
     useMediaThumbnails,
@@ -43,6 +48,7 @@ const {
     locations,
     items,
     isLoading,
+    hasInitialized,
     isScanningAny,
     scanProgressByLocation,
     isScanningLocation,
@@ -51,25 +57,146 @@ const {
     scanAllLocations,
 } = useMediaLibrary();
 
-const activeTab = ref<"recent" | "folders">("recent");
+const browseLocation = useBrowseLocationState();
+const homeTour = useHomeTour();
+const savedHomeState = browseLocation.getHomeState();
+
+const panelEl = ref<HTMLElement | null>(null);
+const activeTab = ref<"recent" | "folders">(savedHomeState.activeTab);
 const sourceFilter = ref<
     "all" | "local_folder" | "network_share" | "custom_path"
->("all");
-const searchQuery = ref("");
-const selectedLocationId = ref<string | null>(null);
-const currentRelativeFolder = ref("");
+    >(savedHomeState.sourceFilter);
+const searchQuery = ref(savedHomeState.searchQuery);
+const selectedLocationId = ref<string | null>(savedHomeState.selectedLocationId);
+const currentRelativeFolder = ref(savedHomeState.currentRelativeFolder);
 const isManageModalOpen = ref(false);
+
+const onOpenHomeGuide = () => {
+    if (props.isFileLoaded || isManageModalOpen.value) return;
+    homeTour.startTour(locations.value.length > 0);
+};
+
+watch(isManageModalOpen, (open) => {
+    if (open) {
+        homeTour.cancelPendingAutoStart();
+        if (homeTour.isActive.value) {
+            homeTour.dismissTour(false);
+        }
+    }
+});
 const favoriteKeySet = computed(
     () => new Set(props.favoritePaths.map((path) => path.trim())),
 );
 const isFavoritedItem = (item: MediaLibraryItem) =>
     favoriteKeySet.value.has(item.playbackKey.trim());
 
+const currentViewScrollKey = () =>
+    getHomeViewScrollKey(
+        activeTab.value,
+        selectedLocationId.value,
+        currentRelativeFolder.value,
+    );
+
+let restoreScrollRafId: number | null = null;
+let pendingScrollRestore = true;
+let isRestoringScroll = false;
+
+const cancelPendingScrollRestore = () => {
+    if (restoreScrollRafId !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(restoreScrollRafId);
+        restoreScrollRafId = null;
+    }
+};
+
+const saveCurrentHomeState = (immediate = false) => {
+    const viewKey = currentViewScrollKey();
+    browseLocation.updateHomeState(
+        {
+            activeTab: activeTab.value,
+            sourceFilter: sourceFilter.value,
+            searchQuery: searchQuery.value,
+            selectedLocationId: selectedLocationId.value,
+            currentRelativeFolder: currentRelativeFolder.value,
+            renderLimit: renderLimit.value,
+        },
+        immediate,
+    );
+    if (panelEl.value && !isRestoringScroll) {
+        browseLocation.setHomeScrollTop(viewKey, panelEl.value.scrollTop, immediate);
+    }
+};
+
+const onPanelScroll = () => {
+    if (!panelEl.value || isRestoringScroll || isLoading.value) return;
+    browseLocation.setHomeScrollTop(currentViewScrollKey(), panelEl.value.scrollTop);
+};
+
+const restoreScrollForCurrentView = () => {
+    if (!panelEl.value || isLoading.value || !pendingScrollRestore) return;
+    const targetTop = browseLocation.getHomeScrollTop(currentViewScrollKey());
+    cancelPendingScrollRestore();
+    isRestoringScroll = true;
+    void nextTick(() => {
+        if (typeof window === "undefined") {
+            if (panelEl.value) panelEl.value.scrollTop = targetTop;
+            isRestoringScroll = false;
+            pendingScrollRestore = false;
+            return;
+        }
+        restoreScrollRafId = window.requestAnimationFrame(() => {
+            restoreScrollRafId = null;
+            if (panelEl.value) {
+                panelEl.value.scrollTop = targetTop;
+            }
+            isRestoringScroll = false;
+            pendingScrollRestore = false;
+        });
+    });
+};
+
+const onPlayHistoryEntry = (entry: HistoryEntry) => {
+    saveCurrentHomeState(true);
+    emit("play-history", entry);
+};
+
+const onPlayLibraryItemClick = (item: MediaLibraryItem) => {
+    saveCurrentHomeState(true);
+    emit("play-library-item", item);
+};
+
+const scheduleHomeTourIfReady = () => {
+    homeTour.scheduleAutoStart(
+        () => locations.value.length > 0,
+        () =>
+            !props.isFileLoaded &&
+            !isManageModalOpen.value &&
+            !isLoading.value &&
+            !document.hidden,
+    );
+};
+
 onMounted(() => {
-    void ensureLoaded();
+    void ensureLoaded().then(() => {
+        if (!isLoading.value) {
+            restoreScrollForCurrentView();
+            scheduleHomeTourIfReady();
+        }
+    });
+    if (!isLoading.value && hasInitialized.value) {
+        restoreScrollForCurrentView();
+        scheduleHomeTourIfReady();
+    }
+});
+
+watch(isLoading, (loading) => {
+    if (!loading) {
+        restoreScrollForCurrentView();
+        scheduleHomeTourIfReady();
+    }
 });
 
 watch(locations, (nextLocations) => {
+    if (!hasInitialized.value) return;
     if (
         selectedLocationId.value &&
         !nextLocations.some((loc) => loc.id === selectedLocationId.value)
@@ -77,6 +204,30 @@ watch(locations, (nextLocations) => {
         selectedLocationId.value = null;
         currentRelativeFolder.value = "";
     }
+});
+
+watch(
+    [activeTab, selectedLocationId, currentRelativeFolder],
+    ([nextTab, nextLoc, nextFolder], [prevTab, prevLoc, prevFolder]) => {
+        if (panelEl.value && !isRestoringScroll) {
+            const prevKey = getHomeViewScrollKey(prevTab, prevLoc, prevFolder);
+            browseLocation.setHomeScrollTop(prevKey, panelEl.value.scrollTop);
+        }
+        browseLocation.updateHomeState({
+            activeTab: nextTab,
+            selectedLocationId: nextLoc,
+            currentRelativeFolder: nextFolder,
+        });
+        pendingScrollRestore = true;
+        restoreScrollForCurrentView();
+    },
+);
+
+watch([sourceFilter, searchQuery], ([nextFilter, nextQuery]) => {
+    browseLocation.updateHomeState({
+        sourceFilter: nextFilter,
+        searchQuery: nextQuery,
+    });
 });
 
 const locationById = computed(() => {
@@ -125,10 +276,10 @@ const getPosterTheme = (
     const firstWord = cleanTitle.split(/[\s._-]+/).find(Boolean) ?? "V";
     const monogram =
         kind === "audio"
-            ? "AUD"
-            : kind === "stream"
-              ? "LIVE"
-              : firstWord.slice(0, 2).toUpperCase();
+        ? "AUD"
+        : kind === "stream"
+        ? "LIVE"
+        : firstWord.slice(0, 2).toUpperCase();
     return {
         bgStyle: `linear-gradient(${angle}deg, ${palette[0]} 0%, ${palette[1]} 100%)`,
         accentColor: palette[2],
@@ -171,15 +322,15 @@ const spotlightEntry = computed(() => {
     const position = Number.isFinite(candidate.lastPosition) ? candidate.lastPosition : 0;
     const progressPercent =
         candidate.isLivePlayback
-            ? 0
-            : duration > 0
-              ? Math.max(0, Math.min(100, (position / duration) * 100))
-              : 0;
+        ? 0
+        : duration > 0
+        ? Math.max(0, Math.min(100, (position / duration) * 100))
+        : 0;
     const timePart = candidate.isLivePlayback
         ? tr("Live")
         : duration > 0
-          ? `${formatTime(position)} / ${formatTime(duration)}`
-          : formatTime(position);
+        ? `${formatTime(position)} / ${formatTime(duration)}`
+        : formatTime(position);
     const metaSegments = [
         timePart,
         getHistoryEntryProtocolLabel(candidate.path),
@@ -214,11 +365,11 @@ const continueWatchingItems = computed(() => {
         const duration = Number.isFinite(entry.duration) ? entry.duration : 0;
         const progressPercent =
             duration > 0
-                ? Math.max(
-                      0,
-                      Math.min(100, (entry.lastPosition / duration) * 100),
-                  )
-                : 0;
+            ? Math.max(
+                0,
+                Math.min(100, (entry.lastPosition / duration) * 100),
+            )
+            : 0;
         if (duration > 0 && progressPercent >= 96) {
             continue;
         }
@@ -233,20 +384,20 @@ const continueWatchingItems = computed(() => {
         const protocolId = getPlaybackProtocolId(entry.path);
         const protocolLabel =
             protocolId === "webdav"
-                ? "WebDAV"
-                : protocolId === "dlna"
-                  ? "DLNA"
-                  : protocolId === "smb"
-                    ? "SMB"
-                    : protocolId === "local"
-                      ? tr("Local")
-                      : protocolId.toUpperCase();
+            ? "WebDAV"
+            : protocolId === "dlna"
+            ? "DLNA"
+            : protocolId === "smb"
+            ? "SMB"
+            : protocolId === "local"
+            ? tr("Local")
+            : protocolId.toUpperCase();
 
         const positionText = formatTime(entry.lastPosition);
         const timePart =
             duration > 0
-                ? `${positionText} / ${formatTime(duration)}`
-                : positionText;
+            ? `${positionText} / ${formatTime(duration)}`
+            : positionText;
         const metaLine = `${timePart} · ${protocolLabel}`;
 
         result.push({
@@ -280,17 +431,22 @@ const filteredItems = computed(() => {
     });
 });
 
-const renderLimit = ref(60);
+const renderLimit = ref(savedHomeState.renderLimit);
 const mountedCardIds = ref<Set<string>>(new Set());
 
-watch(filteredItems, () => {
+watch([sourceFilter, searchQuery], () => {
     renderLimit.value = 60;
     mountedCardIds.value = new Set();
+    browseLocation.updateHomeState({ renderLimit: 60 });
+});
+
+watch(renderLimit, (nextLimit) => {
+    browseLocation.updateHomeState({ renderLimit: nextLimit });
 });
 
 const visibleFilteredItems = computed(() =>
     filteredItems.value.slice(0, renderLimit.value),
-);
+                                     );
 
 const hasMoreFilteredItems = computed(
     () => renderLimit.value < filteredItems.value.length,
@@ -299,8 +455,8 @@ const hasMoreFilteredItems = computed(
 const selectedLocation = computed(
     () =>
         (selectedLocationId.value
-            ? locationById.value.get(selectedLocationId.value)
-            : null) ?? null,
+         ? locationById.value.get(selectedLocationId.value)
+         : null) ?? null,
 );
 
 const rootLocationsFiltered = computed(() => {
@@ -392,14 +548,14 @@ const currentFolderChildren = computed(() => {
                 numeric: true,
                 sensitivity: "base",
             }),
-        );
+             );
 
     files.sort((a, b) =>
         a.title.localeCompare(b.title, undefined, {
             numeric: true,
             sensitivity: "base",
         }),
-    );
+              );
 
     return { subfolders, files };
 });
@@ -496,8 +652,8 @@ const getLocationMetaLine = (loc: MediaLocation): string => {
         const progress = scanProgressByLocation.value[loc.id];
         parts.push(
             progress && progress.status === "scanning"
-                ? `${tr("Scanning…")} ${progress.foundItems}`
-                : tr("Scanning…"),
+            ? `${tr("Scanning…")} ${progress.foundItems}`
+            : tr("Scanning…"),
         );
     } else {
         parts.push(
@@ -523,6 +679,7 @@ const resetFilters = () => {
 const onPlayCurrentFolder = () => {
     const paths = currentFolderPlayablePaths.value;
     if (!paths.length) return;
+    saveCurrentHomeState(true);
     emit("play-folder", paths);
 };
 
@@ -562,9 +719,9 @@ const onThumbnailError = (playbackKey: string, modifiedAt?: number | null) => {
 
 const spotlightThumbnail = computed(() =>
     spotlightEntry.value
-        ? getHistoryThumbnail(spotlightEntry.value.entry.path)
-        : null,
-);
+    ? getHistoryThumbnail(spotlightEntry.value.entry.path)
+    : null,
+                                   );
 
 watch(
     [spotlightEntry, continueWatchingItems, libraryItemByKey],
@@ -596,21 +753,21 @@ watch(
 const observedThumbRequests = new WeakMap<Element, ThumbnailRequest>();
 const thumbObserver =
     typeof IntersectionObserver !== "undefined"
-        ? new IntersectionObserver(
-              (entries, observer) => {
-                  for (const entry of entries) {
-                      if (!entry.isIntersecting) continue;
-                      const req = observedThumbRequests.get(entry.target);
-                      if (req) {
-                          requestThumbnail(req, "normal");
-                      }
-                      observer.unobserve(entry.target);
-                      observedThumbRequests.delete(entry.target);
-                  }
-              },
-              { rootMargin: "240px 0px" },
-          )
-        : null;
+    ? new IntersectionObserver(
+        (entries, observer) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const req = observedThumbRequests.get(entry.target);
+                if (req) {
+                    requestThumbnail(req, "normal");
+                }
+                observer.unobserve(entry.target);
+                observedThumbRequests.delete(entry.target);
+            }
+        },
+        { rootMargin: "240px 0px" },
+    )
+    : null;
 
 const vThumbObserve: Directive<HTMLElement, ThumbnailRequest | null> = {
     mounted(el, binding) {
@@ -654,23 +811,23 @@ const vThumbObserve: Directive<HTMLElement, ThumbnailRequest | null> = {
 const observedCardMounts = new WeakMap<Element, string>();
 const cardMountObserver =
     typeof IntersectionObserver !== "undefined"
-        ? new IntersectionObserver(
-              (entries, observer) => {
-                  for (const entry of entries) {
-                      if (!entry.isIntersecting) continue;
-                      const id = observedCardMounts.get(entry.target);
-                      if (id) {
-                          const next = new Set(mountedCardIds.value);
-                          next.add(id);
-                          mountedCardIds.value = next;
-                      }
-                      observer.unobserve(entry.target);
-                      observedCardMounts.delete(entry.target);
-                  }
-              },
-              { rootMargin: "200px 0px" },
-          )
-        : null;
+    ? new IntersectionObserver(
+        (entries, observer) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                const id = observedCardMounts.get(entry.target);
+                if (id) {
+                    const next = new Set(mountedCardIds.value);
+                    next.add(id);
+                    mountedCardIds.value = next;
+                }
+                observer.unobserve(entry.target);
+                observedCardMounts.delete(entry.target);
+            }
+        },
+        { rootMargin: "200px 0px" },
+    )
+    : null;
 
 const vCardMount: Directive<HTMLElement, string | null> = {
     mounted(el, binding) {
@@ -720,21 +877,21 @@ const vCardMount: Directive<HTMLElement, string | null> = {
 
 const loadMoreObserver =
     typeof IntersectionObserver !== "undefined"
-        ? new IntersectionObserver(
-              (entries) => {
-                  for (const entry of entries) {
-                      if (!entry.isIntersecting) continue;
-                      if (hasMoreFilteredItems.value) {
-                          renderLimit.value = Math.min(
-                              renderLimit.value + 60,
-                              filteredItems.value.length,
-                          );
-                      }
-                  }
-              },
-              { rootMargin: "400px 0px" },
-          )
-        : null;
+    ? new IntersectionObserver(
+        (entries) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                if (hasMoreFilteredItems.value) {
+                    renderLimit.value = Math.min(
+                        renderLimit.value + 60,
+                        filteredItems.value.length,
+                    );
+                }
+            }
+        },
+        { rootMargin: "400px 0px" },
+    )
+    : null;
 
 const vLoadMoreSentinel: Directive<HTMLElement, null> = {
     mounted(el) {
@@ -750,6 +907,12 @@ const vLoadMoreSentinel: Directive<HTMLElement, null> = {
 };
 
 onBeforeUnmount(() => {
+    homeTour.cancelPendingAutoStart();
+    if (homeTour.isActive.value) {
+        homeTour.dismissTour(false);
+    }
+    saveCurrentHomeState(true);
+    cancelPendingScrollRestore();
     thumbObserver?.disconnect();
     cardMountObserver?.disconnect();
     loadMoreObserver?.disconnect();
@@ -769,10 +932,12 @@ const sourceFilterOptions: Array<{
 
 <template>
     <div
+        ref="panelEl"
         class="home-panel panel"
+        @scroll.passive="onPanelScroll"
         @mouseenter="emit('update:hover', true)"
         @mouseleave="emit('update:hover', false)"
-    >
+        >
         <header class="home-header">
             <div class="home-header__title-group">
                 <div class="home-header__heading-col">
@@ -800,7 +965,7 @@ const sourceFilterOptions: Array<{
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         aria-hidden="true"
-                    >
+                        >
                         <circle cx="11" cy="11" r="7" />
                         <path d="M21 21l-4.35-4.35" />
                     </svg>
@@ -810,14 +975,15 @@ const sourceFilterOptions: Array<{
                         type="search"
                         :placeholder="tr('Search library...')"
                         :aria-label="tr('Search library...')"
-                    />
+                        />
                 </div>
 
                 <button
                     class="panel__action panel__action--ghost home-header__btn"
                     type="button"
+                    data-tour-target="home-manage-locations"
                     @click="isManageModalOpen = true"
-                >
+                    >
                     {{ tr("Manage Locations") }}
                 </button>
 
@@ -827,16 +993,39 @@ const sourceFilterOptions: Array<{
                     type="button"
                     :disabled="isScanningAny"
                     @click="scanAllLocations"
-                >
+                    >
                     {{ isScanningAny ? tr("Scanning…") : tr("Rescan") }}
                 </button>
 
                 <button
                     class="panel__action panel__action--accent home-header__btn"
                     type="button"
+                    data-tour-target="home-choose-files"
                     @click="emit('open-file-picker')"
-                >
+                    >
                     {{ tr("Choose Files") }}
+                </button>
+
+                <button
+                    class="panel__action panel__action--ghost home-header__guide-btn"
+                    type="button"
+                    :title="tr('Home guide')"
+                    :aria-label="tr('Open Home guide')"
+                    @click="onOpenHomeGuide"
+                    >
+                    <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.9"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        >
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.1-2.4 3.6" />
+                        <circle cx="12" cy="17" r="0.6" fill="currentColor" stroke="none" />
+                    </svg>
                 </button>
             </div>
         </header>
@@ -849,7 +1038,7 @@ const sourceFilterOptions: Array<{
                             v-if="spotlightEntry.entry.isLivePlayback"
                             class="home-spotlight__live-dot"
                             aria-hidden="true"
-                        ></span>
+                            ></span>
                         <span>{{ tr("Resume Playback") }}</span>
                     </div>
                     <h2 class="home-spotlight__title" :title="spotlightEntry.title">
@@ -862,24 +1051,24 @@ const sourceFilterOptions: Array<{
                         v-if="spotlightEntry.progressPercent > 0"
                         class="home-spotlight__progress"
                         aria-hidden="true"
-                    >
+                        >
                         <div
                             class="home-spotlight__progress-bar"
                             :style="{ width: `${spotlightEntry.progressPercent}%` }"
-                        ></div>
+                            ></div>
                     </div>
                     <div class="home-spotlight__actions">
                         <button
                             type="button"
                             class="panel__action panel__action--accent home-spotlight__btn"
-                            @click="emit('play-history', spotlightEntry.entry)"
-                        >
+                            @click="onPlayHistoryEntry(spotlightEntry.entry)"
+                            >
                             <svg
                                 class="home-spotlight__btn-icon"
                                 viewBox="0 0 24 24"
                                 fill="currentColor"
                                 aria-hidden="true"
-                            >
+                                >
                                 <path d="M8 5.5v13l10.5-6.5z" />
                             </svg>
                             <span>{{ tr("Resume") }}</span>
@@ -888,7 +1077,7 @@ const sourceFilterOptions: Array<{
                             type="button"
                             class="panel__action panel__action--ghost home-spotlight__btn"
                             @click="emit('open-file-picker')"
-                        >
+                            >
                             {{ tr("Choose Files") }}
                         </button>
                     </div>
@@ -898,8 +1087,8 @@ const sourceFilterOptions: Array<{
                     class="home-spotlight__frame"
                     :style="{ background: spotlightEntry.poster.bgStyle }"
                     :aria-label="tr('Resume')"
-                    @click="emit('play-history', spotlightEntry.entry)"
-                >
+                    @click="onPlayHistoryEntry(spotlightEntry.entry)"
+                    >
                     <img
                         v-if="spotlightThumbnail"
                         :src="spotlightThumbnail"
@@ -907,22 +1096,22 @@ const sourceFilterOptions: Array<{
                         class="home-spotlight__thumb"
                         decoding="async"
                         @error="
-                            onThumbnailError(
-                                spotlightEntry.entry.path,
-                                getHistoryModifiedAt(spotlightEntry.entry.path),
-                            )
+                        onThumbnailError(
+                            spotlightEntry.entry.path,
+                            getHistoryModifiedAt(spotlightEntry.entry.path),
+                        )
                         "
-                    />
+                        />
                     <div
                         v-if="!spotlightThumbnail"
                         class="home-cw__artwork-grid"
                         aria-hidden="true"
-                    ></div>
+                        ></div>
                     <span
                         v-if="!spotlightThumbnail"
                         class="home-spotlight__monogram"
                         aria-hidden="true"
-                    >
+                        >
                         {{ spotlightEntry.poster.monogram }}
                     </span>
                     <div class="home-spotlight__scrim" aria-hidden="true"></div>
@@ -951,12 +1140,12 @@ const sourceFilterOptions: Array<{
                     :key="item.entry.path"
                     type="button"
                     class="home-cw__card"
-                    @click="emit('play-history', item.entry)"
-                >
+                    @click="onPlayHistoryEntry(item.entry)"
+                    >
                     <div
                         class="home-cw__artwork"
                         :style="{ background: item.poster.bgStyle }"
-                    >
+                        >
                         <img
                             v-if="getHistoryThumbnail(item.entry.path)"
                             :src="getHistoryThumbnail(item.entry.path)!"
@@ -964,23 +1153,23 @@ const sourceFilterOptions: Array<{
                             class="home-cw__thumb"
                             decoding="async"
                             @error="
-                                onThumbnailError(
-                                    item.entry.path,
-                                    getHistoryModifiedAt(item.entry.path),
-                                )
+                            onThumbnailError(
+                                item.entry.path,
+                                getHistoryModifiedAt(item.entry.path),
+                            )
                             "
-                        />
+                            />
                         <div
                             v-if="!getHistoryThumbnail(item.entry.path)"
                             class="home-cw__artwork-grid"
                             aria-hidden="true"
-                        ></div>
+                            ></div>
                         <span
                             v-if="!getHistoryThumbnail(item.entry.path)"
                             class="home-cw__monogram"
                             :style="{ color: item.poster.accentColor }"
                             aria-hidden="true"
-                        >
+                            >
                             {{ item.poster.monogram }}
                         </span>
                         <span class="home-cw__play-badge" aria-hidden="true">
@@ -993,7 +1182,7 @@ const sourceFilterOptions: Array<{
                             <div
                                 class="home-cw__progress-bar"
                                 :style="{ width: `${item.progressPercent}%` }"
-                            ></div>
+                                ></div>
                         </div>
                     </div>
 
@@ -1008,43 +1197,43 @@ const sourceFilterOptions: Array<{
         </section>
 
         <section v-if="!hasLocations && !isLoading" class="home-onboarding">
-            <div class="home-onboarding__card">
+            <div class="home-onboarding__card" data-tour-target="home-onboarding">
                 <!-- <div class="home-onboarding__emblem" aria-hidden="true">
-                    <svg viewBox="0 0 40 40" fill="none">
-                        <rect
-                            x="2"
-                            y="2"
-                            width="36"
-                            height="36"
-                            rx="10"
-                            stroke="currentColor"
-                            stroke-opacity="0.2"
-                            stroke-width="1.5"
-                        />
-                        <path
-                            d="M13 27V13L27 27V13"
-                            stroke="var(--nira-gold, #f2b705)"
-                            stroke-width="3"
-                            stroke-linecap="round"
-                            stroke-linejoin="round"
-                        />
-                    </svg>
-                </div> -->
+                <svg viewBox="0 0 40 40" fill="none">
+                <rect
+                x="2"
+                y="2"
+                width="36"
+                height="36"
+                rx="10"
+                stroke="currentColor"
+                stroke-opacity="0.2"
+                stroke-width="1.5"
+                />
+                <path
+                d="M13 27V13L27 27V13"
+                stroke="var(--nira-gold, #f2b705)"
+                stroke-width="3"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                />
+            </svg>
+            </div> -->
                 <div class="home-onboarding__copy">
                     <h2 class="home-onboarding__headline">
                         {{
-                            isAndroidPlatform
-                                ? tr("Build your media library or open videos")
-                                : tr(
-                                      "Add folders to build your library, or drop files to play",
-                                  )
+                        isAndroidPlatform
+                        ? tr("Build your media library or open videos")
+                        : tr(
+                            "Add folders to build your library, or drop files to play",
+                        )
                         }}
                     </h2>
                     <p class="home-onboarding__subtext">
                         {{
-                            tr(
-                                "Connect local folders, saved SMB / WebDAV / DLNA shares, stream paths, or playlists. Scan manually anytime with no background slowdown.",
-                            )
+                        tr(
+                            "Connect local folders, saved SMB / WebDAV / DLNA shares, stream paths, or playlists. Scan manually anytime with no background slowdown.",
+                        )
                         }}
                     </p>
                 </div>
@@ -1054,14 +1243,14 @@ const sourceFilterOptions: Array<{
                         type="button"
                         class="panel__action panel__action--accent home-onboarding__btn"
                         @click="isManageModalOpen = true"
-                    >
+                        >
                         {{ tr("Add Media Location") }}
                     </button>
                     <button
                         type="button"
                         class="panel__action panel__action--ghost home-onboarding__btn"
                         @click="emit('open-file-picker')"
-                    >
+                        >
                         {{ tr("Choose Files") }}
                     </button>
                 </div>
@@ -1069,12 +1258,12 @@ const sourceFilterOptions: Array<{
         </section>
 
         <section v-else class="home-section home-section--library">
-            <div class="home-library__toolbar">
+            <div class="home-library__toolbar" data-tour-target="home-library-tabs">
                 <div
                     class="panel__tabs"
                     role="tablist"
                     :aria-label="tr('Library view')"
-                >
+                    >
                     <button
                         class="panel__tab"
                         :class="{ 'panel__tab--active': activeTab === 'recent' }"
@@ -1082,7 +1271,7 @@ const sourceFilterOptions: Array<{
                         role="tab"
                         :aria-selected="activeTab === 'recent'"
                         @click="activeTab = 'recent'"
-                    >
+                        >
                         {{ tr("Recently Added") }}
                     </button>
                     <button
@@ -1094,7 +1283,7 @@ const sourceFilterOptions: Array<{
                         role="tab"
                         :aria-selected="activeTab === 'folders'"
                         @click="activeTab = 'folders'"
-                    >
+                        >
                         {{ tr("Folders") }}
                     </button>
                 </div>
@@ -1104,7 +1293,7 @@ const sourceFilterOptions: Array<{
                         class="panel__tabs"
                         role="tablist"
                         :aria-label="tr('Filter media source')"
-                    >
+                        >
                         <button
                             v-for="filter in sourceFilterOptions"
                             :key="filter.id"
@@ -1117,7 +1306,7 @@ const sourceFilterOptions: Array<{
                             role="tab"
                             :aria-selected="sourceFilter === filter.id"
                             @click="sourceFilter = filter.id"
-                        >
+                            >
                             {{ tr(filter.label) }}
                         </button>
                     </div>
@@ -1134,22 +1323,22 @@ const sourceFilterOptions: Array<{
                 <div v-if="!filteredItems.length" class="home-empty">
                     <div class="home-empty__title">
                         {{
-                            items.length
-                                ? tr("No matching media found")
-                                : isScanningAny
-                                  ? tr("Scanning your media locations…")
-                                  : tr("No scanned media yet")
+                        items.length
+                        ? tr("No matching media found")
+                        : isScanningAny
+                        ? tr("Scanning your media locations…")
+                        : tr("No scanned media yet")
                         }}
                     </div>
                     <div class="home-empty__body">
                         {{
-                            items.length
-                                ? tr(
-                                      "Try clearing your search or switching the source filter.",
-                                  )
-                                : tr(
-                                      "Click Rescan to index playable video and audio files from your added locations.",
-                                  )
+                        items.length
+                        ? tr(
+                            "Try clearing your search or switching the source filter.",
+                        )
+                        : tr(
+                            "Click Rescan to index playable video and audio files from your added locations.",
+                        )
                         }}
                     </div>
                     <div class="home-empty__actions">
@@ -1158,7 +1347,7 @@ const sourceFilterOptions: Array<{
                             class="panel__action panel__action--ghost home-header__btn"
                             type="button"
                             @click="resetFilters"
-                        >
+                            >
                             {{ tr("Reset Filters") }}
                         </button>
                         <button
@@ -1167,7 +1356,7 @@ const sourceFilterOptions: Array<{
                             type="button"
                             :disabled="isScanningAny"
                             @click="scanAllLocations"
-                        >
+                            >
                             {{ isScanningAny ? tr("Scanning…") : tr("Rescan") }}
                         </button>
                     </div>
@@ -1186,185 +1375,185 @@ const sourceFilterOptions: Array<{
                         class="home-media-card"
                         role="button"
                         tabindex="0"
-                        @click="emit('play-library-item', item)"
-                        @keydown.enter="emit('play-library-item', item)"
-                        @keydown.space.prevent="emit('play-library-item', item)"
-                    >
-                        <template v-if="mountedCardIds.has(item.id)">
-                        <div
-                            class="home-media-card__poster"
-                            :style="{
-                                background: getPosterTheme(
-                                    item.id,
-                                    item.title,
-                                    item.mediaKind,
-                                ).bgStyle,
-                            }"
+                        @click="onPlayLibraryItemClick(item)"
+                        @keydown.enter="onPlayLibraryItemClick(item)"
+                        @keydown.space.prevent="onPlayLibraryItemClick(item)"
                         >
-                            <img
-                                v-if="getLibraryItemThumbnail(item)"
-                                :src="getLibraryItemThumbnail(item)!"
-                                alt=""
-                                class="home-media-card__thumb"
-                                decoding="async"
-                                loading="lazy"
-                                @error="
+                        <template v-if="mountedCardIds.has(item.id)">
+                            <div
+                                class="home-media-card__poster"
+                                :style="{
+                                    background: getPosterTheme(
+                                        item.id,
+                                        item.title,
+                                        item.mediaKind,
+                                    ).bgStyle,
+                                }"
+                                >
+                                <img
+                                    v-if="getLibraryItemThumbnail(item)"
+                                    :src="getLibraryItemThumbnail(item)!"
+                                    alt=""
+                                    class="home-media-card__thumb"
+                                    decoding="async"
+                                    loading="lazy"
+                                    @error="
                                     onThumbnailError(
                                         item.playbackKey,
                                         item.modifiedAt,
                                     )
-                                "
-                            />
-                            <div
-                                v-if="!getLibraryItemThumbnail(item)"
-                                class="home-media-card__poster-pattern"
-                                aria-hidden="true"
-                            ></div>
-                            <span
-                                v-if="!getLibraryItemThumbnail(item)"
-                                class="home-media-card__icon"
-                                :style="{
-                                    color: getPosterTheme(
-                                        item.id,
-                                        item.title,
-                                        item.mediaKind,
-                                    ).accentColor,
-                                }"
-                                aria-hidden="true"
-                            >
-                                <svg
-                                    v-if="item.mediaKind === 'audio'"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                >
-                                    <path d="M9 18V5l12-2v13" />
-                                    <circle cx="6" cy="18" r="3" />
-                                    <circle cx="18" cy="16" r="3" />
-                                </svg>
-                                <svg
-                                    v-else-if="item.mediaKind === 'stream'"
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                >
-                                    <circle cx="12" cy="12" r="2" />
-                                    <path
-                                        d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4"
+                                    "
                                     />
-                                    <path
-                                        d="M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"
-                                    />
-                                </svg>
-                                <svg
-                                    v-else
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                >
-                                    <rect
-                                        x="3"
-                                        y="5"
-                                        width="18"
-                                        height="14"
-                                        rx="2.5"
-                                    />
-                                    <path d="M10 9.5l5 2.5-5 2.5z" />
-                                </svg>
-                            </span>
+                                <div
+                                    v-if="!getLibraryItemThumbnail(item)"
+                                    class="home-media-card__poster-pattern"
+                                    aria-hidden="true"
+                                    ></div>
+                                <span
+                                    v-if="!getLibraryItemThumbnail(item)"
+                                    class="home-media-card__icon"
+                                    :style="{
+                                        color: getPosterTheme(
+                                            item.id,
+                                            item.title,
+                                            item.mediaKind,
+                                        ).accentColor,
+                                    }"
+                                    aria-hidden="true"
+                                    >
+                                    <svg
+                                        v-if="item.mediaKind === 'audio'"
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="1.8"
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        >
+                                        <path d="M9 18V5l12-2v13" />
+                                        <circle cx="6" cy="18" r="3" />
+                                        <circle cx="18" cy="16" r="3" />
+                                    </svg>
+                                    <svg
+                                        v-else-if="item.mediaKind === 'stream'"
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="1.8"
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        >
+                                        <circle cx="12" cy="12" r="2" />
+                                        <path
+                                            d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4"
+                                            />
+                                        <path
+                                            d="M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"
+                                            />
+                                    </svg>
+                                    <svg
+                                        v-else
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="1.8"
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        >
+                                        <rect
+                                            x="3"
+                                            y="5"
+                                            width="18"
+                                            height="14"
+                                            rx="2.5"
+                                            />
+                                        <path d="M10 9.5l5 2.5-5 2.5z" />
+                                    </svg>
+                                </span>
 
-                            <span
-                                class="home-media-card__play-overlay"
-                                aria-hidden="true"
-                            >
-                                <svg viewBox="0 0 24 24" fill="currentColor">
-                                    <path d="M8 5.5v13l10.5-6.5z" />
-                                </svg>
-                            </span>
+                                <span
+                                    class="home-media-card__play-overlay"
+                                    aria-hidden="true"
+                                    >
+                                    <svg viewBox="0 0 24 24" fill="currentColor">
+                                        <path d="M8 5.5v13l10.5-6.5z" />
+                                    </svg>
+                                </span>
 
-                            <div
-                                class="home-media-card__poster-scrim"
-                                aria-hidden="true"
-                            ></div>
+                                <div
+                                    class="home-media-card__poster-scrim"
+                                    aria-hidden="true"
+                                    ></div>
 
-                            <button
-                                class="home-media-card__fav"
-                                :class="{
-                                    'home-media-card__fav--added':
-                                        isFavoritedItem(item),
-                                }"
-                                type="button"
-                                :title="
+                                <button
+                                    class="home-media-card__fav"
+                                    :class="{
+                                        'home-media-card__fav--added':
+                                            isFavoritedItem(item),
+                                    }"
+                                    type="button"
+                                    :title="
                                     tr(
                                         isFavoritedItem(item)
-                                            ? 'Remove from Favorites'
-                                            : 'Add to Favorites',
+                                        ? 'Remove from Favorites'
+                                        : 'Add to Favorites',
                                     )
-                                "
-                                :aria-label="
+                                    "
+                                    :aria-label="
                                     tr(
                                         isFavoritedItem(item)
-                                            ? 'Remove from Favorites'
-                                            : 'Add to Favorites',
+                                        ? 'Remove from Favorites'
+                                        : 'Add to Favorites',
                                     )
-                                "
-                                :aria-pressed="isFavoritedItem(item)"
-                                @click.stop="onFavoriteItem(item)"
-                            >
-                                <svg
-                                    viewBox="0 0 24 24"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    stroke-width="1.8"
-                                    stroke-linecap="round"
-                                    stroke-linejoin="round"
-                                >
-                                    <path
-                                        d="M12 17.3l-5.6 3 1.1-6.2L3 9.7l6.2-.9L12 3.2l2.8 5.6 6.2.9-4.5 4.4 1.1 6.2z"
-                                    />
-                                </svg>
-                            </button>
-                        </div>
+                                    "
+                                    :aria-pressed="isFavoritedItem(item)"
+                                    @click.stop="onFavoriteItem(item)"
+                                    >
+                                    <svg
+                                        viewBox="0 0 24 24"
+                                        fill="none"
+                                        stroke="currentColor"
+                                        stroke-width="1.8"
+                                        stroke-linecap="round"
+                                        stroke-linejoin="round"
+                                        >
+                                        <path
+                                            d="M12 17.3l-5.6 3 1.1-6.2L3 9.7l6.2-.9L12 3.2l2.8 5.6 6.2.9-4.5 4.4 1.1 6.2z"
+                                            />
+                                    </svg>
+                                </button>
+                            </div>
 
-                        <div class="home-media-card__body">
-                            <div
-                                class="home-media-card__title"
-                                :title="item.title"
-                            >
-                                {{ item.title }}
+                            <div class="home-media-card__body">
+                                <div
+                                    class="home-media-card__title"
+                                    :title="item.title"
+                                    >
+                                    {{ item.title }}
+                                </div>
+                                <div class="home-media-card__meta">
+                                    {{ getItemMetaLine(item) }}
+                                </div>
+                                <div
+                                    class="home-media-card__folder"
+                                    :title="item.displayPath"
+                                    >
+                                    {{ getItemFolderLabel(item) }}
+                                </div>
                             </div>
-                            <div class="home-media-card__meta">
-                                {{ getItemMetaLine(item) }}
-                            </div>
-                            <div
-                                class="home-media-card__folder"
-                                :title="item.displayPath"
-                            >
-                                {{ getItemFolderLabel(item) }}
-                            </div>
-                        </div>
                         </template>
                         <div
                             v-else
                             class="home-media-card__placeholder"
                             aria-hidden="true"
-                        ></div>
+                            ></div>
                     </div>
                     <div
                         v-if="hasMoreFilteredItems"
                         v-load-more-sentinel
                         class="home-grid__sentinel"
                         aria-hidden="true"
-                    ></div>
+                        ></div>
                 </div>
             </template>
 
@@ -1373,7 +1562,7 @@ const sourceFilterOptions: Array<{
                     <nav
                         class="home-folders__breadcrumbs"
                         :aria-label="tr('Folder path')"
-                    >
+                        >
                         <button
                             class="home-folders__crumb"
                             :class="{
@@ -1382,10 +1571,10 @@ const sourceFilterOptions: Array<{
                             }"
                             type="button"
                             @click="
-                                selectedLocationId = null;
-                                currentRelativeFolder = '';
+                            selectedLocationId = null;
+                            currentRelativeFolder = '';
                             "
-                        >
+                            >
                             {{ tr("Locations") }}
                         </button>
 
@@ -1399,14 +1588,14 @@ const sourceFilterOptions: Array<{
                                 }"
                                 type="button"
                                 @click="currentRelativeFolder = ''"
-                            >
+                                >
                                 {{ selectedLocation.label }}
                             </button>
 
                             <template
                                 v-for="(crumb, index) in folderBreadcrumbs"
                                 :key="crumb.path"
-                            >
+                                >
                                 <span class="home-folders__sep">/</span>
                                 <button
                                     class="home-folders__crumb"
@@ -1417,7 +1606,7 @@ const sourceFilterOptions: Array<{
                                     }"
                                     type="button"
                                     @click="currentRelativeFolder = crumb.path"
-                                >
+                                    >
                                     {{ crumb.label }}
                                 </button>
                             </template>
@@ -1427,13 +1616,13 @@ const sourceFilterOptions: Array<{
                     <div
                         v-if="selectedLocation"
                         class="home-folders__bar-actions"
-                    >
+                        >
                         <button
                             v-if="currentFolderPlayablePaths.length"
                             class="panel__action panel__action--accent home-folders__bar-btn"
                             type="button"
                             @click="onPlayCurrentFolder"
-                        >
+                            >
                             {{ tr("Play Folder") }}
                         </button>
                         <button
@@ -1441,11 +1630,11 @@ const sourceFilterOptions: Array<{
                             type="button"
                             :disabled="isScanningLocation(selectedLocation.id)"
                             @click="scanLocation(selectedLocation.id)"
-                        >
+                            >
                             {{
-                                isScanningLocation(selectedLocation.id)
-                                    ? tr("Scanning…")
-                                    : tr("Rescan")
+                            isScanningLocation(selectedLocation.id)
+                            ? tr("Scanning…")
+                            : tr("Rescan")
                             }}
                         </button>
                     </div>
@@ -1458,9 +1647,9 @@ const sourceFilterOptions: Array<{
                         </div>
                         <div class="home-empty__body">
                             {{
-                                tr(
-                                    "Adjust your filter or add a new folder in Manage Locations.",
-                                )
+                            tr(
+                                "Adjust your filter or add a new folder in Manage Locations.",
+                            )
                             }}
                         </div>
                     </div>
@@ -1475,11 +1664,11 @@ const sourceFilterOptions: Array<{
                             @click="openLocationFolder(loc.id)"
                             @keydown.enter="openLocationFolder(loc.id)"
                             @keydown.space.prevent="openLocationFolder(loc.id)"
-                        >
+                            >
                             <span
                                 class="home-folder-card__icon"
                                 aria-hidden="true"
-                            >
+                                >
                                 <svg
                                     viewBox="0 0 24 24"
                                     fill="none"
@@ -1487,10 +1676,10 @@ const sourceFilterOptions: Array<{
                                     stroke-width="1.8"
                                     stroke-linecap="round"
                                     stroke-linejoin="round"
-                                >
+                                    >
                                     <path
                                         d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
-                                    />
+                                        />
                                 </svg>
                             </span>
                             <div class="home-folder-card__body">
@@ -1503,7 +1692,7 @@ const sourceFilterOptions: Array<{
                                 <div
                                     v-if="loc.lastError"
                                     class="home-folder-card__error"
-                                >
+                                    >
                                     {{ loc.lastError }}
                                 </div>
                             </div>
@@ -1512,11 +1701,11 @@ const sourceFilterOptions: Array<{
                                 type="button"
                                 :disabled="isScanningLocation(loc.id)"
                                 @click.stop="scanLocation(loc.id)"
-                            >
+                                >
                                 {{
-                                    isScanningLocation(loc.id)
-                                        ? tr("Scanning…")
-                                        : tr("Rescan")
+                                isScanningLocation(loc.id)
+                                ? tr("Scanning…")
+                                : tr("Rescan")
                                 }}
                             </button>
                         </div>
@@ -1526,19 +1715,19 @@ const sourceFilterOptions: Array<{
                 <template v-else>
                     <div
                         v-if="
-                            !currentFolderChildren.subfolders.length &&
-                            !currentFolderChildren.files.length
+                        !currentFolderChildren.subfolders.length &&
+                        !currentFolderChildren.files.length
                         "
                         class="home-empty"
-                    >
+                        >
                         <div class="home-empty__title">
                             {{ tr("This folder has no indexed media") }}
                         </div>
                         <div class="home-empty__body">
                             {{
-                                tr(
-                                    "Click Rescan to index files in this location, or adjust your search query.",
-                                )
+                            tr(
+                                "Click Rescan to index files in this location, or adjust your search query.",
+                            )
                             }}
                         </div>
                     </div>
@@ -1547,20 +1736,20 @@ const sourceFilterOptions: Array<{
                         <div
                             v-if="currentFolderChildren.subfolders.length"
                             class="home-folders__subdirs"
-                        >
+                            >
                             <button
                                 v-for="dir in currentFolderChildren.subfolders"
                                 :key="dir.fullRelativePath"
                                 type="button"
                                 class="home-subdir-chip"
                                 @click="
-                                    currentRelativeFolder = dir.fullRelativePath
+                                currentRelativeFolder = dir.fullRelativePath
                                 "
-                            >
+                                >
                                 <span
                                     class="home-subdir-chip__icon-wrap"
                                     aria-hidden="true"
-                                >
+                                    >
                                     <svg
                                         class="home-subdir-chip__icon"
                                         viewBox="0 0 24 24"
@@ -1569,10 +1758,10 @@ const sourceFilterOptions: Array<{
                                         stroke-width="1.8"
                                         stroke-linecap="round"
                                         stroke-linejoin="round"
-                                    >
+                                        >
                                         <path
                                             d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"
-                                        />
+                                            />
                                     </svg>
                                 </span>
                                 <span class="home-subdir-chip__name">
@@ -1587,7 +1776,7 @@ const sourceFilterOptions: Array<{
                         <div
                             v-if="currentFolderChildren.files.length"
                             class="home-grid"
-                        >
+                            >
                             <div
                                 v-for="item in currentFolderChildren.files"
                                 :key="item.id"
@@ -1599,12 +1788,12 @@ const sourceFilterOptions: Array<{
                                 class="home-media-card"
                                 role="button"
                                 tabindex="0"
-                                @click="emit('play-library-item', item)"
-                                @keydown.enter="emit('play-library-item', item)"
+                                @click="onPlayLibraryItemClick(item)"
+                                @keydown.enter="onPlayLibraryItemClick(item)"
                                 @keydown.space.prevent="
-                                    emit('play-library-item', item)
+                                onPlayLibraryItemClick(item)
                                 "
-                            >
+                                >
                                 <div
                                     class="home-media-card__poster"
                                     :style="{
@@ -1614,7 +1803,7 @@ const sourceFilterOptions: Array<{
                                             item.mediaKind,
                                         ).bgStyle,
                                     }"
-                                >
+                                    >
                                     <img
                                         v-if="getLibraryItemThumbnail(item)"
                                         :src="getLibraryItemThumbnail(item)!"
@@ -1623,17 +1812,17 @@ const sourceFilterOptions: Array<{
                                         decoding="async"
                                         loading="lazy"
                                         @error="
-                                            onThumbnailError(
-                                                item.playbackKey,
-                                                item.modifiedAt,
-                                            )
+                                        onThumbnailError(
+                                            item.playbackKey,
+                                            item.modifiedAt,
+                                        )
                                         "
-                                    />
+                                        />
                                     <div
                                         v-if="!getLibraryItemThumbnail(item)"
                                         class="home-media-card__poster-pattern"
                                         aria-hidden="true"
-                                    ></div>
+                                        ></div>
                                     <span
                                         v-if="!getLibraryItemThumbnail(item)"
                                         class="home-media-card__icon"
@@ -1645,7 +1834,7 @@ const sourceFilterOptions: Array<{
                                             ).accentColor,
                                         }"
                                         aria-hidden="true"
-                                    >
+                                        >
                                         <svg
                                             v-if="item.mediaKind === 'audio'"
                                             viewBox="0 0 24 24"
@@ -1654,7 +1843,7 @@ const sourceFilterOptions: Array<{
                                             stroke-width="1.8"
                                             stroke-linecap="round"
                                             stroke-linejoin="round"
-                                        >
+                                            >
                                             <path d="M9 18V5l12-2v13" />
                                             <circle cx="6" cy="18" r="3" />
                                             <circle cx="18" cy="16" r="3" />
@@ -1667,56 +1856,56 @@ const sourceFilterOptions: Array<{
                                             stroke-width="1.8"
                                             stroke-linecap="round"
                                             stroke-linejoin="round"
-                                        >
+                                            >
                                             <rect
                                                 x="3"
                                                 y="5"
                                                 width="18"
                                                 height="14"
                                                 rx="2.5"
-                                            />
+                                                />
                                             <path d="M10 9.5l5 2.5-5 2.5z" />
                                         </svg>
                                     </span>
                                     <span
                                         class="home-media-card__play-overlay"
                                         aria-hidden="true"
-                                    >
+                                        >
                                         <svg
                                             viewBox="0 0 24 24"
                                             fill="currentColor"
-                                        >
+                                            >
                                             <path d="M8 5.5v13l10.5-6.5z" />
                                         </svg>
                                     </span>
                                     <div
                                         class="home-media-card__poster-scrim"
                                         aria-hidden="true"
-                                    ></div>
+                                        ></div>
                                     <button
                                         class="home-media-card__fav"
                                         :class="{
                                             'home-media-card__fav--added':
                                                 isFavoritedItem(item),
-                                        }"
+                                            }"
                                         type="button"
                                         :title="
-                                            tr(
-                                                isFavoritedItem(item)
-                                                    ? 'Remove from Favorites'
-                                                    : 'Add to Favorites',
-                                            )
+                                        tr(
+                                        isFavoritedItem(item)
+                                        ? 'Remove from Favorites'
+                                        : 'Add to Favorites',
+                                        )
                                         "
                                         :aria-label="
-                                            tr(
-                                                isFavoritedItem(item)
-                                                    ? 'Remove from Favorites'
-                                                    : 'Add to Favorites',
-                                            )
+                                        tr(
+                                        isFavoritedItem(item)
+                                        ? 'Remove from Favorites'
+                                        : 'Add to Favorites',
+                                        )
                                         "
                                         :aria-pressed="isFavoritedItem(item)"
                                         @click.stop="onFavoriteItem(item)"
-                                    >
+                                        >
                                         <svg
                                             viewBox="0 0 24 24"
                                             fill="none"
@@ -1724,10 +1913,10 @@ const sourceFilterOptions: Array<{
                                             stroke-width="1.8"
                                             stroke-linecap="round"
                                             stroke-linejoin="round"
-                                        >
+                                            >
                                             <path
                                                 d="M12 17.3l-5.6 3 1.1-6.2L3 9.7l6.2-.9L12 3.2l2.8 5.6 6.2.9-4.5 4.4 1.1 6.2z"
-                                            />
+                                                />
                                         </svg>
                                     </button>
                                 </div>
@@ -1735,7 +1924,7 @@ const sourceFilterOptions: Array<{
                                     <div
                                         class="home-media-card__title"
                                         :title="item.title"
-                                    >
+                                        >
                                         {{ item.title }}
                                     </div>
                                     <div class="home-media-card__meta">
@@ -1758,7 +1947,7 @@ const sourceFilterOptions: Array<{
         <MediaLocationsModal
             :open="isManageModalOpen"
             @close="isManageModalOpen = false"
-        />
+            />
     </div>
 </template>
 
@@ -1853,6 +2042,27 @@ const sourceFilterOptions: Array<{
     white-space: nowrap;
     flex-shrink: 0;
     border-radius: 8px;
+}
+
+.home-header__guide-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border-radius: 8px;
+    color: var(--text-muted);
+}
+
+.home-header__guide-btn:hover {
+    color: var(--text-color);
+}
+
+.home-header__guide-btn svg {
+    width: 16px;
+    height: 16px;
 }
 
 .home-spotlight__card {

@@ -16,6 +16,7 @@ import { useFullscreenTransition } from "./useFullscreenTransition";
 import type { CoreClient } from "../core-client/CoreClient";
 import type { DesktopPlaylistEditor } from "../core-client/PlaylistClient";
 import { isTauriRuntime } from "../utils/tauriRuntime";
+import { usePlaybackTour } from "./usePlaybackTour";
 
 export type SideActionId = "home" | "history" | "network" | "settings";
 export type ClearConfirmTarget = "playlist" | "history" | null;
@@ -83,8 +84,12 @@ export const useAppBootstrap = (
         }
     };
 
+    const playbackTour = usePlaybackTour();
+
     const shouldKeepControlsVisible = () =>
-        isPointerOverUi.value || (isMacOS && isPipEnabled.value);
+        isPointerOverUi.value ||
+        playbackTour.isActive.value ||
+        (isMacOS && isPipEnabled.value);
 
     const { hideAllMenus, toggleMenu, closeAllMenus } = useMenuControls(
         tracks,

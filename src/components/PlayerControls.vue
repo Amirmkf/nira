@@ -254,7 +254,8 @@ onUnmounted(() => {
     <div
         class="player-controls"
         :class="{ 'ui-hidden': props.isHidden }"
-    >
+        data-tour-target="controls"
+        >
         <div class="player-controls-content">
             <SeekBar
                 v-if="!isLivePlayback"
@@ -266,7 +267,7 @@ onUnmounted(() => {
                 :disabled="seekDisabled()"
                 :disabled-reason="seekDisabledReason()"
                 @seek="emit('seek', $event)"
-            />
+                />
             <div ref="controlsViewportRef" class="controls-main-viewport">
                 <div
                     ref="controlsMainRef"
@@ -274,7 +275,7 @@ onUnmounted(() => {
                     :style="{
                         '--controls-main-scale': controlsMainScale.toString(),
                     }"
-                >
+                    >
                     <LeftControls
                         :is-playing="isPlaying"
                         :current-time="currentTime"
@@ -298,7 +299,7 @@ onUnmounted(() => {
                         @next-track="emit('next-track')"
                         @set-volume="emit('set-volume', $event)"
                         @toggle-muted="emit('toggle-muted')"
-                    />
+                        />
                     <RightControls
                         :current-speed="currentSpeed"
                         :current-zoom="currentZoom"
@@ -317,7 +318,7 @@ onUnmounted(() => {
                         :gamma="gamma"
                         :hue="hue"
                         :global-color-adjustments-enabled="
-                            globalColorAdjustmentsEnabled
+                        globalColorAdjustmentsEnabled
                         "
                         :global-crop-zoom-enabled="globalCropZoomEnabled"
                         :is-loop-one="isLoopOne"
@@ -351,7 +352,7 @@ onUnmounted(() => {
                         @set-speed-continuously="emit('set-speed-continuously', $event)"
                         @set-audio-delay="emit('set-audio-delay', $event)"
                         @set-sub-delay-for-target="
-                            emit('set-sub-delay-for-target', $event)
+                        emit('set-sub-delay-for-target', $event)
                         "
                         @set-sub-font-family="emit('set-sub-font-family', $event)"
                         @set-sub-font-size="emit('set-sub-font-size', $event)"
@@ -364,13 +365,13 @@ onUnmounted(() => {
                         @set-gamma="emit('set-gamma', $event)"
                         @set-hue="emit('set-hue', $event)"
                         @set-global-color-adjustments-enabled="
-                            emit('set-global-color-adjustments-enabled', $event)
+                        emit('set-global-color-adjustments-enabled', $event)
                         "
                         @set-global-crop-zoom-enabled="
-                            emit('set-global-crop-zoom-enabled', $event)
+                        emit('set-global-crop-zoom-enabled', $event)
                         "
                         @update-crop-zoom="
-                            emit('update-crop-zoom', $event)
+                        emit('update-crop-zoom', $event)
                         "
                         @select-audio="emit('select-audio', $event)"
                         @select-sub-track="emit('select-sub-track', $event)"
@@ -381,7 +382,7 @@ onUnmounted(() => {
                         @find-online-sub="emit('find-online-sub')"
                         @toggle-fullscreen="emit('toggle-fullscreen')"
                         @update:show-subtitle-advanced-settings="emit('update:showSubtitleAdvancedSettings', $event)"
-                    />
+                        />
                 </div>
             </div>
         </div>

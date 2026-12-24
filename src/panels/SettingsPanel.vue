@@ -7,6 +7,8 @@ import {
     useRemoteControlQrDialog,
     type RemoteControlStatus,
 } from "../composables/useRemoteControlQrDialog";
+import { useHomeTour } from "../composables/useHomeTour";
+import { usePlaybackTour } from "../composables/usePlaybackTour";
 import RemoteControlQrDialog from "../components/RemoteControlQrDialog.vue";
 import MediaLocationsManager from "../components/MediaLocationsManager.vue";
 import CustomSelect from "../components/CustomSelect.vue";
@@ -80,6 +82,20 @@ const {
     retryAudioOutput,
     isLoading,
 } = useSettingsPanel();
+
+const homeTour = useHomeTour();
+const hasArmedHomeGuideReplay = ref(false);
+const onReplayHomeGuide = () => {
+    homeTour.requestReplay();
+    hasArmedHomeGuideReplay.value = true;
+};
+
+const playbackTour = usePlaybackTour();
+const hasArmedGuideReplay = ref(false);
+const onReplayPlaybackGuide = () => {
+    playbackTour.requestReplay();
+    hasArmedGuideReplay.value = true;
+};
 
 const languageSetting = computed(() =>
     settingGroups.value
@@ -1065,6 +1081,42 @@ onBeforeUnmount(() => {
                                 · mpv {{ runtimeVersions?.mpvVersion ?? tr("Unavailable") }}
                                 · FFmpeg {{ runtimeVersions?.ffmpegVersion ?? tr("Unavailable") }}
                             </span>
+                        </div>
+                    </div>
+                    <div class="panel__row panel__row--card">
+                        <div class="panel__card-text">
+                            <div class="panel__card-title">{{ tr("Home Guide") }}</div>
+                        </div>
+                        <div class="panel__control panel__control--card">
+                            <button
+                                class="panel__reset"
+                                type="button"
+                                @click="onReplayHomeGuide"
+                                >
+                                {{
+                                hasArmedHomeGuideReplay || homeTour.pendingReplay.value
+                                ? tr("Ready on Home")
+                                : tr("Replay Guide")
+                                }}
+                            </button>
+                        </div>
+                    </div>
+                    <div class="panel__row panel__row--card">
+                        <div class="panel__card-text">
+                            <div class="panel__card-title">{{ tr("Playback Guide") }}</div>
+                        </div>
+                        <div class="panel__control panel__control--card">
+                            <button
+                                class="panel__reset"
+                                type="button"
+                                @click="onReplayPlaybackGuide"
+                                >
+                                {{
+                                hasArmedGuideReplay || playbackTour.pendingReplay.value
+                                ? tr("Ready for next video")
+                                : tr("Replay Guide")
+                                }}
+                            </button>
                         </div>
                     </div>
                     <div class="panel__row panel__row--card">

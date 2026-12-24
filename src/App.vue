@@ -14,6 +14,7 @@ import ContextMenu from "./components/ContextMenu.vue";
 import OnlineSubtitleDialog from "./components/OnlineSubtitleDialog.vue";
 import RemoteControlQrDialog from "./components/RemoteControlQrDialog.vue";
 import WindowResizeRegions from "./components/WindowResizeRegions.vue";
+import PlaybackSpotlightTour from "./components/PlaybackSpotlightTour.vue";
 import { usePlaybackShortcuts } from "./composables/usePlaybackShortcuts";
 import { usePlaybackFlow } from "./composables/usePlaybackFlow";
 import { useAppUiPersistence } from "./composables/useAppUiPersistence";
@@ -42,6 +43,9 @@ import { useRemoteControlQrDialog } from "./composables/useRemoteControlQrDialog
 import { useAudioOutput } from "./composables/useAudioOutput";
 import { useAudioEffects } from "./composables/useAudioEffects";
 import { useSidebarTheme } from "./composables/useSidebarTheme";
+import { useBrowseLocationState } from "./composables/useBrowseLocationState";
+import { useHomeTour } from "./composables/useHomeTour";
+import { usePlaybackTour } from "./composables/usePlaybackTour";
 import { tauriCoreClient } from "./core-client/tauriPlaybackClient";
 import { tauriPlaylistClient } from "./core-client/tauriPlaylistClient";
 import { tauriPlaylistSourceClient } from "./core-client/tauriPlaylistSourceClient";
@@ -105,7 +109,64 @@ const {
 } = useAppBootstrap(tauriCoreClient, desktopPlaylistClient);
 
 const { sidebarTheme, cycleSidebarTheme } = useSidebarTheme();
+const browseLocation = useBrowseLocationState();
+const homeTour = useHomeTour();
+const playbackTour = usePlaybackTour();
+const isAnyTourOpen = computed(
+    () => playbackTour.isActive.value || homeTour.isActive.value,
+);
+const activeTourStep = computed(() =>
+    playbackTour.isActive.value
+    ? playbackTour.activeStep.value
+    : homeTour.activeStep.value,
+                               );
+const activeTourStepIndex = computed(() =>
+    playbackTour.isActive.value
+    ? (playbackTour.activeStepIndex.value ?? 0)
+    : (homeTour.activeStepIndex.value ?? 0),
+                                    );
+const activeTourTotalSteps = computed(() =>
+    playbackTour.isActive.value
+    ? playbackTour.totalSteps
+    : homeTour.totalSteps.value,
+                                     );
+const activeTourIsFirstStep = computed(() =>
+    playbackTour.isActive.value
+    ? playbackTour.isFirstStep.value
+    : homeTour.isFirstStep.value,
+                                      );
+const activeTourIsLastStep = computed(() =>
+    playbackTour.isActive.value
+    ? playbackTour.isLastStep.value
+    : homeTour.isLastStep.value,
+                                     );
+const onActiveTourNext = () => {
+    if (playbackTour.isActive.value) {
+        playbackTour.nextStep();
+    } else if (homeTour.isActive.value) {
+        homeTour.nextStep();
+    }
+};
+const onActiveTourPrev = () => {
+    if (playbackTour.isActive.value) {
+        playbackTour.prevStep();
+    } else if (homeTour.isActive.value) {
+        homeTour.prevStep();
+    }
+};
+const onActiveTourDismiss = () => {
+    if (playbackTour.isActive.value) {
+        playbackTour.dismissTour();
+    } else if (homeTour.isActive.value) {
+        homeTour.dismissTour();
+    }
+};
 const clearNavSelectionDuringLoad = ref(false);
+const backButtonLabel = computed(() => {
+    if (browseLocation.returnPanel.value === "network") return "Network";
+    if (browseLocation.returnPanel.value === "history") return "History";
+    return "Home";
+});
 const isCastPopoverOpen = ref(false);
 const playbackLoadingState = usePlaybackLoadingState();
 const { isLoading, loadingUrl, loadError, clearLoadError } = playbackLoadingState;
@@ -132,6 +193,12 @@ const playbackFlow = usePlaybackFlow({
     isInfoOpen,
     loadingState: playbackLoadingState,
     onPlaybackIntent: async () => {
+        if (!player.state.media.isFileLoaded) {
+            const origin = activePanel.value;
+            browseLocation.setReturnPanel(
+                origin === "history" || origin === "network" ? origin : "home",
+            );
+        }
         await persistCurrentManualWindow();
         clearNavSelectionDuringLoad.value = true;
     },
@@ -325,6 +392,23 @@ const onSideNavNavigate = async (
     await onNavAction(panel);
 };
 
+const onBackHome = () => {
+    if (playbackTour.isActive.value) {
+        playbackTour.dismissTour(true);
+    }
+    void onSideNavNavigate(browseLocation.returnPanel.value);
+};
+
+const onOpenGuide = () => {
+    if (!player.state.media.isFileLoaded) return;
+    hideAllMenus();
+    isInfoOpen.value = false;
+    closePlaylist();
+    ui.showControls.value = true;
+    ui.stopInactivityTimer();
+    playbackTour.startTour();
+};
+
 const openSettingsFromPlaybackContextMenu = async () => {
     clearNavSelectionDuringLoad.value = false;
     await onNavAction("settings");
@@ -389,6 +473,7 @@ const clearPlaybackSurfaceClickTimer = () => {
 };
 
 const isPlaybackMenuOpen = () =>
+    playbackTour.isActive.value ||
     playbackContextMenu.isOpen.value ||
     isInfoOpen.value ||
     isPlaylistOpen.value ||
@@ -455,7 +540,39 @@ onMounted(() => {
 });
 onBeforeUnmount(() => {
     updateSection.dispose();
+    playbackTour.cancelPendingAutoStart();
 });
+
+watch(
+    () => player.state.media.isFileLoaded,
+    (loaded) => {
+        if (loaded) {
+            homeTour.cancelPendingAutoStart();
+            if (homeTour.isActive.value) {
+                homeTour.dismissTour(false);
+            }
+            ui.showControls.value = true;
+            playbackTour.scheduleAutoStart();
+        } else {
+            playbackTour.cancelPendingAutoStart();
+            if (playbackTour.isActive.value) {
+                playbackTour.dismissTour(false);
+            }
+        }
+    },
+);
+
+watch(
+    () => playbackTour.isActive.value,
+    (active) => {
+        if (active) {
+            ui.showControls.value = true;
+            ui.stopInactivityTimer();
+        } else if (player.state.media.isFileLoaded) {
+            ui.resetInactivityTimer();
+        }
+    },
+);
 const {
     onAppMouseDownCapture: onWindowDragMouseDownCapture,
     onAppTouchStartCapture: onWindowDragTouchStartCapture,
@@ -665,7 +782,6 @@ useAppStartupBindings({
         @contextmenu="playbackContextMenu.onContextMenu"
         >
         <SideActionsNav
-            v-show="!player.state.media.isFileLoaded || isPointerNearLeft"
             :is-playback-active="isPlaybackActive"
             :active-panel="activePanel"
             :nav-active-panel="sideNavActivePanel"
@@ -673,6 +789,11 @@ useAppStartupBindings({
             :sidebar-theme="sidebarTheme"
             :has-available-update="updateSection.hasAvailableUpdate.value"
             :available-update-version="updateSection.availableUpdateVersion.value"
+            :soft-visible="ui.showControls.value"
+            :force-visible="
+            isPointerNearLeft ||
+            playbackTour.forceRevealTarget.value === 'left-nav'
+            "
             @navigate="onSideNavNavigate"
             @open-file-picker="requestOpenFilePicker"
             @toggle-playlist="togglePlaylist"
@@ -690,6 +811,7 @@ useAppStartupBindings({
             :is-info-open="isInfoOpen"
             :is-playlist-open="isPlaylistOpen"
             :is-loading="isLoadingForCurrentUrl"
+            :back-label="backButtonLabel"
             :playback-title-mode="playbackTitleMode"
             :compact-mode-enabled="playerHeaderCompactModeEnabled"
             :is-fullscreen="player.state.window.isFullscreen"
@@ -706,6 +828,8 @@ useAppStartupBindings({
             @update:url="onUpdateUrl"
             @load-file="onLoadFile"
             @open-file-picker="requestOpenFilePicker"
+            @back-home="onBackHome"
+            @open-guide="onOpenGuide"
             :is-favorited="isCurrentFavorited"
             @toggle-info="toggleInfo"
             @toggle-playlist="togglePlaylist"
@@ -934,6 +1058,10 @@ useAppStartupBindings({
 
         <PlaylistPeekButton
             v-show="!isPlaylistOpen"
+            :soft-visible="player.state.media.isFileLoaded && ui.showControls.value"
+            :force-visible="
+            playbackTour.forceRevealTarget.value === 'right-playlist'
+            "
             :disabled="
             tracks.showAudioMenu.value ||
             tracks.showSubMenu.value ||
@@ -951,7 +1079,7 @@ useAppStartupBindings({
             confirm-text="Clear"
             @cancel="closeClearConfirm"
             @confirm="onConfirmClear"
-        />
+            />
 
         <ConfirmDialog
             :open="isUpdateNotePromptOpen"
@@ -963,7 +1091,7 @@ useAppStartupBindings({
             size="wide"
             @cancel="closeUpdateNotePrompt"
             @confirm="onConfirmUpdateNotePrompt"
-        >
+            >
             <div class="update-note">
                 <template v-if="updateNotePromptBlocks.length">
                     <template
@@ -1022,6 +1150,18 @@ useAppStartupBindings({
 
         <WindowResizeRegions
             v-if="isLinuxPlatform && !player.state.window.isFullscreen"
+            />
+
+        <PlaybackSpotlightTour
+            :open="isAnyTourOpen"
+            :step="activeTourStep"
+            :step-index="activeTourStepIndex"
+            :total-steps="activeTourTotalSteps"
+            :is-first-step="activeTourIsFirstStep"
+            :is-last-step="activeTourIsLastStep"
+            @next="onActiveTourNext"
+            @prev="onActiveTourPrev"
+            @dismiss="onActiveTourDismiss"
             />
     </main>
 </template>

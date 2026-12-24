@@ -25,6 +25,7 @@ const props = defineProps<{
     isPlaylistOpen: boolean;
     isFavorited: boolean;
     isLoading: boolean;
+    backLabel?: string;
     playbackTitleMode: PlaybackTitleMode;
     compactModeEnabled: boolean;
     isFullscreen: boolean;
@@ -44,6 +45,8 @@ const emit = defineEmits<{
     (e: "update:url", value: string): void;
     (e: "load-file"): void;
     (e: "open-file-picker"): void;
+    (e: "back-home"): void;
+    (e: "open-guide"): void;
     (e: "toggle-info"): void;
     (e: "toggle-playlist"): void;
     (e: "toggle-favorite"): void;
@@ -895,6 +898,32 @@ watch(
         <form class="top-bar__row" @submit.prevent="emit('load-file')">
             <div class="top-bar__content">
                 <button
+                    v-if="props.isFileLoaded"
+                    class="top-bar__back-home"
+                    type="button"
+                    data-tour-target="back-home"
+                    :title="`Back to ${props.backLabel || 'Home'}`"
+                    :aria-label="`Back to ${props.backLabel || 'Home'}`"
+                    @pointerdown.stop
+                    @click.stop="emit('back-home')"
+                    >
+                    <svg
+                        class="top-bar__back-home-icon"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        >
+                        <path d="M15 18l-6-6 6-6" />
+                    </svg>
+                    <span class="top-bar__back-home-label">{{
+                        props.backLabel || "Home"
+                        }}</span>
+                </button>
+                <button
                     v-if="!props.compactModeEnabled || props.isFileLoaded"
                     class="icon-button top-bar__info"
                     :class="{ 'top-bar__info--active': props.isInfoOpen }"
@@ -1005,6 +1034,32 @@ watch(
                     @select="onUrlContextMenuSelect"
                     @close="closeUrlContextMenu"
                     />
+
+                <button
+                    v-if="props.isFileLoaded"
+                    class="icon-button top-bar__action top-bar__guide"
+                    type="button"
+                    title="Playback guide"
+                    aria-label="Open playback guide"
+                    @pointerdown.stop
+                    @click.stop="emit('open-guide')"
+                    >
+                    <svg
+                        class="icon-outline"
+                        xmlns="http://www.w3.org/2000/svg"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.9"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                        >
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="M9.6 9.4a2.5 2.5 0 0 1 4.8.9c0 1.7-2.4 2.1-2.4 3.6" />
+                        <circle cx="12" cy="17" r="0.6" fill="currentColor" stroke="none" />
+                    </svg>
+                </button>
 
                 <CastDevicePopover
                     :is-file-loaded="props.isFileLoaded"
@@ -1506,6 +1561,87 @@ watch(
     opacity: 0.78;
 }
 
+.top-bar__back-home {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+    height: var(--top-bar-action-size);
+    margin-top: var(--top-bar-action-margin-top);
+    padding: 0 10px 0 6px;
+    border-radius: 8px;
+    border: 1px solid var(--surface-border-strong);
+    background: var(--surface-subtle);
+    color: inherit;
+    font-family: var(--font-sans);
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+        color var(--motion-fast),
+        background-color var(--motion-fast),
+        border-color var(--motion-fast);
+}
+
+.video-mode .top-bar__back-home {
+    border-color: rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.12);
+    color: #fafafa;
+}
+
+.top-bar__back-home:hover {
+    background: var(--surface-interactive);
+    border-color: var(--surface-border-strong);
+}
+
+.video-mode .top-bar__back-home:hover {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.36);
+}
+
+.top-bar__back-home:active {
+    opacity: 0.82;
+}
+
+.top-bar__back-home:focus-visible {
+    outline: 2px solid var(--focus-color);
+    outline-offset: 2px;
+}
+
+.top-bar__back-home-icon {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+}
+
+.top-bar__back-home-label {
+    white-space: nowrap;
+}
+
+@media (max-width: 639px) {
+    .top-bar__back-home {
+        width: var(--top-bar-action-size);
+        padding: 0;
+        justify-content: center;
+    }
+
+    .top-bar__back-home-label {
+        display: none;
+    }
+}
+
+:root[data-platform="android"] .top-bar__back-home {
+    width: var(--top-bar-action-size);
+    padding: 0;
+    justify-content: center;
+}
+
+:root[data-platform="android"] .top-bar__back-home-label {
+    display: none;
+}
+
 .top-bar__info {
     margin-top: var(--top-bar-info-margin-top);
     margin-left: var(--top-bar-info-margin-left);
@@ -1913,6 +2049,7 @@ watch(
 @media (prefers-reduced-motion: reduce) {
     .top-bar,
     .top-bar__input,
+    .top-bar__back-home,
     .top-bar__action,
     .top-bar__info,
     .top-bar__playlist,

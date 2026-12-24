@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { settingsLocale, translateSettingsText } from "../i18n";
 import type { HistoryEntry } from "../types/history";
 import { formatDateTime } from "../utils/formatDateTime";
 import { formatMonthDay } from "../utils/formatMonthDay";
 import { formatTime } from "../utils/formatTime";
+import { useBrowseLocationState } from "../composables/useBrowseLocationState";
 import { useHistoryPanel } from "../composables/useHistoryPanel";
 
 const props = defineProps<{
@@ -31,7 +32,99 @@ const {
     clearExpandedIfMatches,
 } = useHistoryPanel();
 
-const searchQuery = ref("");
+const browseLocation = useBrowseLocationState();
+const savedHistoryState = browseLocation.getHistoryState();
+
+const listEl = ref<HTMLElement | null>(null);
+const searchQuery = ref(savedHistoryState.searchQuery);
+
+let pendingScrollRestore = savedHistoryState.scrollTop > 0;
+let isRestoringScroll = false;
+let restoreScrollRafId: number | null = null;
+
+const cancelPendingScrollRestore = () => {
+    if (restoreScrollRafId !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(restoreScrollRafId);
+        restoreScrollRafId = null;
+    }
+};
+
+const saveHistoryState = (immediate = false) => {
+    browseLocation.updateHistoryState(
+        {
+            searchQuery: searchQuery.value,
+            scrollTop:
+                listEl.value && !isRestoringScroll
+                ? listEl.value.scrollTop
+                : undefined,
+        },
+        immediate,
+    );
+};
+
+const onListScroll = () => {
+    if (!listEl.value || isRestoringScroll || props.isLoading) return;
+    browseLocation.updateHistoryState({ scrollTop: listEl.value.scrollTop });
+};
+
+const restoreListScroll = () => {
+    if (!listEl.value || props.isLoading || !pendingScrollRestore) return;
+    const targetTop = browseLocation.getHistoryState().scrollTop;
+    if (targetTop <= 0) {
+        pendingScrollRestore = false;
+        return;
+    }
+    cancelPendingScrollRestore();
+    isRestoringScroll = true;
+    void nextTick(() => {
+        if (typeof window === "undefined") {
+            if (listEl.value) listEl.value.scrollTop = targetTop;
+            isRestoringScroll = false;
+            pendingScrollRestore = false;
+            return;
+        }
+        restoreScrollRafId = window.requestAnimationFrame(() => {
+            restoreScrollRafId = null;
+            if (listEl.value) {
+                listEl.value.scrollTop = targetTop;
+            }
+            isRestoringScroll = false;
+            pendingScrollRestore = false;
+        });
+    });
+};
+
+const onPlayEntry = (entry: HistoryEntry) => {
+    saveHistoryState(true);
+    emit("play-history", entry);
+};
+
+watch(searchQuery, (nextQuery) => {
+    browseLocation.updateHistoryState({ searchQuery: nextQuery, scrollTop: 0 });
+    pendingScrollRestore = false;
+    if (listEl.value) listEl.value.scrollTop = 0;
+});
+
+watch(
+    [listEl, () => props.isLoading],
+    ([el, loading]) => {
+        if (el && !loading) {
+            restoreListScroll();
+        }
+    },
+    { flush: "post" },
+);
+
+onMounted(() => {
+    if (!props.isLoading) {
+        restoreListScroll();
+    }
+});
+
+onBeforeUnmount(() => {
+    saveHistoryState(true);
+    cancelPendingScrollRestore();
+});
 
 const onRemoveEntry = (entry: HistoryEntry) => {
     emit("remove-history", entry);
@@ -107,7 +200,7 @@ const groupedHistory = computed(() => {
                         stroke-linecap="round"
                         stroke-linejoin="round"
                         aria-hidden="true"
-                    >
+                        >
                         <circle cx="11" cy="11" r="7" />
                         <path d="M21 21l-4.35-4.35" />
                     </svg>
@@ -117,14 +210,14 @@ const groupedHistory = computed(() => {
                         type="search"
                         :placeholder="tr('Search history...')"
                         :aria-label="tr('Search history...')"
-                    />
+                        />
                 </div>
                 <button
                     class="panel__reset"
                     type="button"
                     @click.stop="emit('clear-history')"
                     :disabled="props.isLoading || !props.history.length"
-                >
+                    >
                     {{ tr("Clear") }}
                 </button>
             </div>
@@ -152,12 +245,17 @@ const groupedHistory = computed(() => {
                         </div>
                     </div>
 
-                    <div v-else class="history__list">
+                    <div
+                        v-else
+                        ref="listEl"
+                        class="history__list"
+                        @scroll.passive="onListScroll"
+                        >
                         <section
                             v-for="group in groupedHistory"
                             :key="group.id"
                             class="history__group"
-                        >
+                            >
                             <div class="history__group-head">
                                 <span class="history__group-title">{{ group.label }}</span>
                                 <span class="history__group-count">{{ group.entries.length }}</span>
@@ -169,10 +267,10 @@ const groupedHistory = computed(() => {
                                     class="history__item"
                                     role="button"
                                     tabindex="0"
-                                    @click="emit('play-history', entry)"
-                                    @keydown.enter="emit('play-history', entry)"
-                                    @keydown.space.prevent="emit('play-history', entry)"
-                                >
+                                    @click="onPlayEntry(entry)"
+                                    @keydown.enter="onPlayEntry(entry)"
+                                    @keydown.space.prevent="onPlayEntry(entry)"
+                                    >
                                     <div class="history__header">
                                         <button
                                             class="history__toggle"
@@ -182,11 +280,11 @@ const groupedHistory = computed(() => {
                                             @keydown.space.prevent.stop
                                             :aria-expanded="expandedPath === entry.path"
                                             :title="
-                                                expandedPath === entry.path
-                                                    ? tr('Collapse')
-                                                    : tr('Expand')
+                                            expandedPath === entry.path
+                                            ? tr('Collapse')
+                                            : tr('Expand')
                                             "
-                                        >
+                                            >
                                             <svg
                                                 class="history__chevron"
                                                 :class="{
@@ -200,7 +298,7 @@ const groupedHistory = computed(() => {
                                                 stroke-linecap="round"
                                                 stroke-linejoin="round"
                                                 aria-hidden="true"
-                                            >
+                                                >
                                                 <path d="M6 9l6 6 6-6" />
                                             </svg>
                                         </button>
@@ -211,30 +309,30 @@ const groupedHistory = computed(() => {
                                                     'history__name--expanded':
                                                         expandedPath === entry.path,
                                                 }"
-                                            >
+                                                >
                                                 {{
-                                                    middleEllipsis(
-                                                        getDisplayName(entry),
-                                                    )
+                                                middleEllipsis(
+                                                    getDisplayName(entry),
+                                                )
                                                 }}
                                             </div>
                                             <span class="history__protocols">
                                                 <template
                                                     v-for="(badge, idx) in getProtocolBadges(entry)"
                                                     :key="badge.id"
-                                                >
+                                                    >
                                                     <span
                                                         v-if="idx > 0"
                                                         class="history__protocol-sep"
                                                         aria-hidden="true"
-                                                    >
+                                                        >
                                                         ·
                                                     </span>
                                                     <span
                                                         class="history__protocol"
                                                         :class="`history__protocol--${badge.id}`"
                                                         :title="`${tr('Resume')} ${getPlaybackProgressLabel(entry)}`"
-                                                    >
+                                                        >
                                                         {{ badge.label }}
                                                     </span>
                                                 </template>
@@ -242,12 +340,12 @@ const groupedHistory = computed(() => {
                                                     v-if="!entry.isLivePlayback && entry.duration > 0"
                                                     class="history__progress-inline"
                                                     :title="`${tr('Resume')} ${getPlaybackProgressLabel(entry)}`"
-                                                >
+                                                    >
                                                     <span class="history__progress-track">
                                                         <span
                                                             class="history__progress-fill"
                                                             :style="{ width: `${getPlaybackProgressPercent(entry)}%` }"
-                                                        ></span>
+                                                            ></span>
                                                     </span>
                                                     <span class="history__progress-pct">
                                                         {{ Math.round(getPlaybackProgressPercent(entry)) }}%
@@ -259,7 +357,7 @@ const groupedHistory = computed(() => {
                                             <span
                                                 class="history__last-played"
                                                 :title="formatDateTime(entry.lastPlayedAt)"
-                                            >
+                                                >
                                                 {{ formatMonthDay(entry.lastPlayedAt) }}
                                             </span>
                                             <button
@@ -269,24 +367,24 @@ const groupedHistory = computed(() => {
                                                 }"
                                                 type="button"
                                                 :aria-label="
-                                                    entry.isPinned
-                                                        ? tr('Unpin history item')
-                                                        : tr('Pin history item')
+                                                entry.isPinned
+                                                ? tr('Unpin history item')
+                                                : tr('Pin history item')
                                                 "
                                                 :title="
-                                                    entry.isPinned ? tr('Unpin from top') : tr('Pin to top')
+                                                entry.isPinned ? tr('Unpin from top') : tr('Pin to top')
                                                 "
                                                 @click.stop="emit('toggle-pin-history', entry)"
                                                 @keydown.enter.stop
                                                 @keydown.space.prevent.stop
-                                            >
+                                                >
                                                 <svg
                                                     class="history__pin-icon"
                                                     xmlns="http://www.w3.org/2000/svg"
                                                     viewBox="0 -960 960 960"
                                                     fill="currentColor"
                                                     aria-hidden="true"
-                                                >
+                                                    >
                                                     <path d="m640-480 80 80v80H520v240l-40 40-40-40v-240H240v-80l80-80v-280h-40v-80h400v80h-40v280Zm-286 80h252l-46-46v-314H400v314l-46 46Zm126 0Z" />
                                                 </svg>
                                             </button>
@@ -295,15 +393,15 @@ const groupedHistory = computed(() => {
                                     <div
                                         v-if="expandedPath === entry.path"
                                         class="history__details"
-                                    >
+                                        >
                                         <div class="history__meta history__meta--inline">
                                             <span class="history__meta-main">
                                                 {{ formatTime(entry.lastPosition) }}
                                                 /
                                                 {{
-                                                    entry.duration > 0
-                                                        ? formatTime(entry.duration)
-                                                        : "—"
+                                                entry.duration > 0
+                                                ? formatTime(entry.duration)
+                                                : "—"
                                                 }}
                                             </span>
                                             <span class="history__meta-sep">·</span>
@@ -321,7 +419,7 @@ const groupedHistory = computed(() => {
                                             @click.stop="onRemoveEntry(entry)"
                                             @keydown.enter.stop
                                             @keydown.space.prevent.stop
-                                        >
+                                            >
                                             <svg
                                                 class="history__remove-icon"
                                                 xmlns="http://www.w3.org/2000/svg"
@@ -329,10 +427,10 @@ const groupedHistory = computed(() => {
                                                 viewBox="0 -960 960 960"
                                                 width="24px"
                                                 fill="currentColor"
-                                            >
+                                                >
                                                 <path
                                                     d="M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z"
-                                                />
+                                                    />
                                             </svg>
                                         </button>
                                     </div>

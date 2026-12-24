@@ -1,7 +1,15 @@
 <script setup lang="ts">
-defineProps<{
-    disabled: boolean;
-}>();
+const props = withDefaults(
+    defineProps<{
+        disabled: boolean;
+        softVisible?: boolean;
+        forceVisible?: boolean;
+    }>(),
+    {
+        softVisible: false,
+        forceVisible: false,
+    },
+);
 
 const emit = defineEmits<{
     toggle: [];
@@ -15,18 +23,26 @@ const onToggle = () => {
 <template>
     <button
         class="playlist-peek-area"
-        :class="{ 'playlist-peek-area--disabled': disabled }"
+        :class="{
+            'playlist-peek-area--disabled': props.disabled,
+            'playlist-peek-area--soft': props.softVisible && !props.forceVisible,
+            'playlist-peek-area--full': props.forceVisible,
+        }"
         type="button"
         title="Playlist"
         aria-label="Open playlist"
         @click="onToggle"
-    >
-        <span class="playlist-peek" aria-hidden="true">
+        >
+        <span
+            class="playlist-peek"
+            data-tour-target="right-playlist"
+            aria-hidden="true"
+            >
             <svg
                 xmlns="http://www.w3.org/2000/svg"
                 viewBox="0 -960 960 960"
                 fill="currentColor"
-            >
+                >
                 <path d="M560-280 360-480l200-200v400Z" />
             </svg>
         </span>
@@ -86,12 +102,19 @@ const onToggle = () => {
     height: 32px;
 }
 
+.playlist-peek-area--soft .playlist-peek {
+    opacity: 0.44;
+    transform: translateX(4px) translateY(var(--playlist-peek-offset-y));
+}
+
+.playlist-peek-area--full .playlist-peek,
 .playlist-peek-area:hover .playlist-peek,
 .playlist-peek-area:focus-visible .playlist-peek {
     opacity: 1;
     transform: translateX(0) translateY(var(--playlist-peek-offset-y));
 }
 
+.playlist-peek-area--full .playlist-peek,
 .playlist-peek-area:hover .playlist-peek {
     border-color: var(--surface-border-strong);
 }
